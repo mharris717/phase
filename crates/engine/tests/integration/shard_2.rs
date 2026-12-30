@@ -539,6 +539,7 @@ mod cross_zone_target_disjunction;
 mod crow_storm;
 mod crowd_control_warden_dual_counters;
 mod cruel_calculations_mill_count;
+mod cruel_grimnarch_controller_gains_life;
 mod cruel_revival_destroy_and_return_5281;
 mod cryptex_collect_evidence_mana_ability;
 mod cryptic_pursuit_face_down_dies_card_gate;

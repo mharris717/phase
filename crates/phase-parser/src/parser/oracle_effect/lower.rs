@@ -9162,6 +9162,8 @@ pub(super) fn rebind_decline_body_recipient(effect: &mut Effect) {
         | Effect::Discard { target, .. }
         | Effect::Mill { target, .. }
         | Effect::DealDamage { target, .. } => rebind(target),
+        // CR 119.3: "you gain life" is the printed controller's gain.
+        Effect::GainLife { player, .. } => rebind(player),
         Effect::Token { owner, .. } => rebind(owner),
         // CR 608.2c: "that player exiles …" in the body is the scoped opponent's
         // own move, so its performer follows the same rebind.
