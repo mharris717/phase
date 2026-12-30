@@ -10312,9 +10312,8 @@ fn damage_target_filter_to_prevent_target(
 
 /// CR 115.1 + CR 115.10a: the recipient of a "the next time ... would deal
 /// damage [to X] this turn" prevention: a declared target, "you" (alone or with
-/// your permanents), or, with no recipient printed, everything the source would
-/// damage. `None` when a
-/// recipient is printed but not carried by either form.
+/// your permanents), the source's host, or, with no recipient printed, everything
+/// the source would damage. `None` when any other recipient is printed.
 fn read_next_time_recipient(
     declared: Option<&TargetFilter>,
     scope: Option<&DamageTargetFilter>,
@@ -10333,6 +10332,13 @@ fn read_next_time_recipient(
                 )
             })
             .map(|target| (target, EffectScope::Single));
+    }
+    // CR 303.4m + CR 301.5f + CR 115.10a: "enchanted creature" is the source's host: one
+    // object, and not a target (Kithkin Armor).
+    if let Some(host) = parse_damage_recipient_valid_card_filter(would_clause)
+        .filter(TargetFilter::contains_source_attachment_host)
+    {
+        return Some((host, EffectScope::Single));
     }
     nom_primitives::scan_at_word_boundaries(
         would_clause,

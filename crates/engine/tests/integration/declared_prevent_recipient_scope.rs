@@ -17,13 +17,15 @@ use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::trigger_index::reindex_object_triggers;
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
-    DamageTargetFilter, DamageTargetPlayerScope, Effect, EffectKind, EffectScope, TargetRef,
+    DamageTargetFilter, DamageTargetPlayerScope, Effect, EffectKind, EffectScope, TargetFilter,
+    TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::counter::{parse_counter_type, CounterType};
 use engine::types::events::GameEvent;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
+use engine::types::keywords::Keyword;
 use engine::types::mana::{ManaColor, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::zones::Zone;
@@ -46,6 +48,7 @@ const DEFEND_THE_HEARTH: &str =
 const CHAMELEON_BLUR: &str = "Prevent all damage that creatures would deal to players this turn.";
 const PRODIGAL_SORCERER: &str = "{T}: This creature deals 1 damage to any target.";
 const FYLGJA: &str = "Enchant creature\nThis Aura enters with four healing counters on it.\nRemove a healing counter from this Aura: Prevent the next 1 damage that would be dealt to enchanted creature this turn.\n{2}{W}: Put a healing counter on this Aura.";
+const AURA_GRAFT: &str = "Gain control of target Aura that's attached to a permanent. Attach it to another permanent it can enchant.";
 const PYROCLASM: &str = "Pyroclasm deals 2 damage to each creature.";
 const BOLT: &str = "Lightning Bolt deals 3 damage to any target.";
 const REVERED_ELDER: &str =
@@ -740,6 +743,72 @@ fn fylgja_does_not_shield_a_creature_wearing_a_different_aura() {
         1,
         "reach guard: Fylgja's shield still protects its enchanted creature"
     );
+}
+
+/// F1. CR 608.2h + CR 303.4m: "enchanted creature" is the creature Fylgja was on
+/// as the ability resolved. CR 615.7: the shield stays on that creature when
+/// Aura Graft moves Fylgja to another one.
+#[test]
+fn fylgjas_shield_stays_on_the_creature_when_fylgja_moves() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let a = scenario.add_creature(P0, "A", 3, 3).id();
+    let b = scenario.add_creature(P0, "B", 3, 3).id();
+    let c = scenario.add_creature(P0, "C", 3, 3).id();
+    let fylgja = fylgja_on(&mut scenario);
+    let graft = scenario
+        .add_spell_to_hand_from_oracle(P0, "Aura Graft", true, AURA_GRAFT)
+        .id();
+    let pyroclasm = scenario
+        .add_spell_to_hand_from_oracle(P0, "Pyroclasm", false, PYROCLASM)
+        .id();
+    let mut runner = scenario.build();
+    {
+        // CR 702.5a: Aura Graft reads where Fylgja may go from its Enchant keyword.
+        let enchant = Keyword::Enchant(TargetFilter::Typed(TypedFilter::creature()));
+        let object = runner.state_mut().objects.get_mut(&fylgja).unwrap();
+        object.keywords.push(enchant.clone());
+        object.base_keywords.push(enchant);
+    }
+    attach(&mut runner, fylgja, a);
+
+    runner.activate(fylgja, 0).resolve();
+    runner.cast(graft).target_object(fylgja).resolve();
+    let WaitingFor::EffectZoneChoice {
+        effect_kind: EffectKind::Attach,
+        cards,
+        ..
+    } = runner.state().waiting_for.clone()
+    else {
+        panic!(
+            "expected Fylgja's new host to be chosen, got {:?}",
+            runner.state().waiting_for
+        );
+    };
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    assert!(cards.contains(&b) && cards.contains(&c), "{cards:?}");
+    runner
+        .act(GameAction::SelectCards { cards: vec![b] })
+        .expect("choose B");
+    runner.advance_until_stack_empty();
+    assert_eq!(
+        runner.state().objects[&fylgja].attached_to,
+        Some(AttachTarget::Object(b)),
+        "reach guard: Fylgja moved to B"
+    );
+
+    let outcome = runner.cast(pyroclasm).resolve();
+    assert_eq!(
+        outcome.damage_marked(a),
+        1,
+        "the creature Fylgja was on keeps the shield"
+    );
+    assert_eq!(
+        outcome.damage_marked(b),
+        2,
+        "the creature Fylgja is on now was never given one"
+    );
+    assert_eq!(outcome.damage_marked(c), 2);
 }
 
 /// Unsupported source placements must never install a recipient shield

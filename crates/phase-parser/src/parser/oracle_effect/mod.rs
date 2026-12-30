@@ -11428,11 +11428,8 @@ fn carry_nested_clause_history(
     destination.extend(history);
 }
 
-/// Lift of a lowered clause onto a fresh definition, for the seven sites that need a
-/// `ParsedEffectClause` as a nested branch/sub-definition rather than as a chain link:
-/// `try_parse_unless_three_branch_choice` (×3, one per branch), `try_parse_put_counter_choice`,
-/// `try_parse_compound_subject_each`, and `subject.rs`'s
-/// `try_parse_source_and_other_restriction_clause` + `try_parse_target_and_relative_pump_clause`.
+/// Lift of a lowered clause onto a fresh definition, for every site that needs a
+/// `ParsedEffectClause` as a nested branch/sub-definition rather than as a chain link.
 ///
 /// The clause is destructured EXHAUSTIVELY on purpose. A field-by-field copy off a still-owned
 /// `clause` silently drops any field its author forgets, which is exactly how `unless_pay` came
@@ -11467,7 +11464,7 @@ fn carry_nested_clause_history(
 ///     marked; the definition it becomes is unmarked, so `oracle::resolve_unlowered_guards`
 ///     never settles it and the body is emitted with its guard dropped — the pre-existing base
 ///     behaviour, and the same direction the other fail-open path takes. Transferring the mark
-///     instead would let the resolver gap bodies these seven sites currently emit, which is a
+///     instead would let the resolver gap bodies these sites currently emit, which is a
 ///     behavioural change with its own measurement, not a tidy-up.
 fn ability_definition_from_clause(
     kind: AbilityKind,

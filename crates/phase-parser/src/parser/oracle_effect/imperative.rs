@@ -10997,9 +10997,10 @@ pub(super) fn parse_prevention_amount(
 /// recipient is declared or untargeted. Tiers 0 and 1 are singular references
 /// (`Single`). Tier 2 classifies through `parse_target_with_syntax`: a phrase
 /// with the "target" keyword is a declared recipient (`Single`); a descriptor
-/// phrase ("creatures", "players", "creatures you control", "enchanted
-/// creature") is an untargeted population (`All`), except the `TrackedSet`
-/// sentinel ("those creatures"), a frozen antecedent reference (`Single`).
+/// phrase ("creatures", "players", "creatures you control") is an untargeted
+/// population (`All`), except the `TrackedSet` sentinel ("those creatures"), a
+/// frozen antecedent reference (`Single`); the source's host ("enchanted
+/// creature", CR 303.4m) is one object (`Single`), read as the ability resolves.
 pub(super) fn resolve_prevent_recipient(
     recipient: TextPair<'_>,
     parent_target_available: bool,
@@ -11053,7 +11054,11 @@ fn resolve_prevent_recipient_with_context(
     }
     let scope = match syntax {
         TargetSyntax::TargetKeyword => EffectScope::Single,
-        TargetSyntax::Descriptor if filter.is_context_ref() => EffectScope::Single,
+        TargetSyntax::Descriptor
+            if filter.is_context_ref() || filter.contains_source_attachment_host() =>
+        {
+            EffectScope::Single
+        }
         TargetSyntax::Descriptor => EffectScope::All,
     };
     Some((filter, scope))

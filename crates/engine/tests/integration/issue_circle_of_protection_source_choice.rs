@@ -6,8 +6,8 @@
 
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
-    extract_target_filter_from_effect, AbilityKind, Effect, FilterProp, TargetFilter, TypeFilter,
-    TypedFilter,
+    extract_target_filter_from_effect, AbilityKind, Effect, FilterProp, TargetChoiceTiming,
+    TargetFilter, TypeFilter, TypedFilter,
 };
 use engine::types::keywords::Keyword;
 use engine::types::mana::ManaColor;
@@ -426,6 +426,32 @@ fn next_time_preventions_are_used_up_once() {
     assert_eq!(effect["scope"], "AllDamage", "{effect}");
     assert!(effect.get("damage_source_filter").is_some(), "{effect}");
     assert!(!announces_a_target(&effect), "{effect}");
+
+    // CR 303.4m + CR 115.10a: "enchanted creature" is one object and no target. It is read as the
+    // ability resolves, so nothing is asked for when the ability is announced.
+    const KITHKIN_ARMOR: &str = "Enchant creature\nEnchanted creature can't be blocked by creatures with power 3 or greater.\nSacrifice this Aura: The next time a source of your choice would deal damage to enchanted creature this turn, prevent that damage.";
+    let effect = only_prevention("Kithkin Armor", "Enchantment", KITHKIN_ARMOR);
+    assert_eq!(effect["lifetime"]["type"], "OneOpportunity", "{effect}");
+    assert_eq!(effect["recipient_scope"]["type"], "Single", "{effect}");
+    assert_eq!(
+        effect["target"]["properties"],
+        serde_json::json!([{ "type": "EnchantedBy" }]),
+        "{effect}"
+    );
+    assert!(effect.get("damage_source_filter").is_some(), "{effect}");
+    let parsed = parse_oracle_text(
+        KITHKIN_ARMOR,
+        "Kithkin Armor",
+        &["Enchant".to_string()],
+        &["Enchantment".to_string()],
+        &["Aura".to_string()],
+    );
+    let shield = parsed
+        .abilities
+        .iter()
+        .find(|ability| matches!(&*ability.effect, Effect::PreventDamage { .. }))
+        .expect("the prevention ability");
+    assert_eq!(shield.target_choice_timing, TargetChoiceTiming::Resolution);
 }
 
 /// CR 609.7b: "black or red" is either color, and "of the chosen color" is the color chosen for
@@ -469,52 +495,45 @@ fn chosen_source_colors_are_kept() {
     }
 }
 
-/// A prevention that is not "the next time", or whose source or recipient is not fully read,
+/// A prevention that is not "the next time", or whose source is not fully read,
 /// is not used up by one event (CR 611.2a), and card data does not mention a lifetime.
 #[test]
 fn other_preventions_keep_their_turn_long_reading() {
-    for (name, card_type, text, reads_source) in [
+    for (name, card_type, text, source_unread) in [
         (
             "Pay No Heed",
             "Instant",
             "Prevent all damage a source of your choice would deal this turn.",
-            None,
+            false,
         ),
         (
             "Healing Grace",
             "Instant",
             "Prevent the next 3 damage that would be dealt to any target this turn by a source of your choice. You gain 3 life.",
-            None,
-        ),
-        (
-            "Kithkin Armor",
-            "Enchantment",
-            "Enchant creature\nEnchanted creature can't be blocked by creatures with power 3 or greater.\nSacrifice this Aura: The next time a source of your choice would deal damage to enchanted creature this turn, prevent that damage.",
-            Some(true),
+            false,
         ),
         (
             "Circle of Protection: Art",
             "Enchantment",
             "As this enchantment enters, choose an artist.\n{1}{W}: The next time a source of your choice with art by the chosen artist would deal damage to you this turn, prevent that damage.\n{1}{W}: Return this enchantment to its owner's hand.",
-            Some(false),
+            true,
         ),
         (
             "Circle of Protection: Shadow",
             "Enchantment",
             "{1}: The next time a creature of your choice with shadow would deal damage to you this turn, prevent that damage.",
-            Some(false),
+            true,
         ),
     ] {
         let effect = only_prevention(name, card_type, text);
         assert!(effect.get("lifetime").is_none(), "{name}: {effect}");
-        if let Some(reads_source) = reads_source {
+        if source_unread {
             assert_eq!(
                 effect["recipient_scope"]["type"], "Single",
                 "{name}: {effect}"
             );
-            assert_eq!(
-                effect.get("damage_source_filter").is_some(),
-                reads_source,
+            assert!(
+                effect.get("damage_source_filter").is_none(),
                 "{name}: {effect}"
             );
             assert!(!announces_a_target(&effect), "{name}: {effect}");

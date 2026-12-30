@@ -29,8 +29,8 @@ use crate::types::ability::{
     ChosenSubtypeKind, ColorChangeMode, ContinuousEffectOnset, ContinuousModification,
     ControllerRef, CopyRecipient, DamageSource, Duration, EachDamageRecipient, Effect, EffectScope,
     FilterProp, MultiTargetSpec, ObjectScope, PlayerFilter, PlayerRelation, PlayerScope, PtValue,
-    QuantityExpr, SharedQuality, StaticCondition, StaticDefinition, TargetFilter, ThisWayCause,
-    TypeFilter, TypedFilter,
+    QuantityExpr, SharedQuality, StaticCondition, StaticDefinition, TargetChoiceTiming,
+    TargetFilter, ThisWayCause, TypeFilter, TypedFilter,
 };
 use crate::types::game_state_kinds::DayNight;
 use crate::types::identifiers::TrackedSetId;
@@ -942,6 +942,38 @@ fn try_parse_subject_continuous_clause(
     let onset = predicate_onset(&predicate.to_lowercase());
     if let Some(mut clause) = try_parse_additive_type_continuous_clause(subject, predicate, ctx) {
         clause.entry_onset = onset;
+        return Some(clause);
+    }
+    // CR 608.2d + CR 608.2c: the choice is its own instruction; the predicate applies to the
+    // chosen object.
+    if let Some(object) = parse_host_or_object_choice(subject, ctx) {
+        let chosen = SubjectApplication {
+            affected: TargetFilter::ParentTarget,
+            target: None,
+            multi_target: None,
+            inherits_parent: true,
+            is_optional: false,
+            player_anaphor: None,
+        };
+        let mut grant =
+            build_continuous_clause(chosen, predicate, ctx, clause_names_deferred_parser(text))?;
+        // CR 611.2a: the duration belongs to the grant. The clause shell has already peeled a
+        // trailing one and stamps it on the enclosing choice only.
+        if grant.duration.is_none() {
+            if let Some(duration) = ctx.stated_clause_duration.clone() {
+                grant = with_clause_duration(grant, duration);
+            }
+        }
+        grant.entry_onset = onset;
+        ctx.declared_target_choice_timing = Some(TargetChoiceTiming::Resolution);
+        let (grant, history) = super::ability_definition_from_clause(AbilityKind::Spell, grant);
+        let mut clause = parsed_clause(Effect::TargetOnly { target: object });
+        clause.sub_ability = Some(Box::new(grant));
+        super::carry_nested_clause_history(
+            &mut clause.history,
+            history,
+            crate::parser::oracle_ir::history_provenance::InstructionStep::SubAbility,
+        );
         return Some(clause);
     }
     let application = parse_subject_application_for(subject, ctx, AnaphorConsumer::AffectedObject)?;
@@ -5360,6 +5392,26 @@ fn conjunct_subject_filter(conjunct: TextPair<'_>, ctx: &mut ParseContext) -> Op
         && !application.is_optional
         && filter_is_unionable(&application.affected);
     plain.then_some(application.affected)
+}
+
+/// CR 608.2d + CR 115.10a: "equipped creature or a creature you control named Vecna" (Hand of
+/// Vecna) names one object, chosen as the ability resolves. The article keeps out plural and
+/// "each" subjects, which are populations.
+fn parse_host_or_object_choice(subject: &str, ctx: &mut ParseContext) -> Option<TargetFilter> {
+    let lower = subject.to_lowercase();
+    let subject = TextPair::new(subject, &lower);
+    let (before, _, after) = nom_primitives::scan_preceded(subject.lower, |input| {
+        value((), tag::<_, _, OracleError<'_>>("or ")).parse(input)
+    })?;
+    nom_primitives::parse_article(after).ok()?;
+    let host = subject.split_at(before.len()).0.trim_end();
+    let object = subject.split_at(subject.lower.len() - after.len()).1;
+    let mut tentative = ctx.clone();
+    let host = conjunct_subject_filter(host, &mut tentative)
+        .filter(TargetFilter::contains_source_attachment_host)?;
+    let object = conjunct_subject_filter(object, &mut tentative)?;
+    *ctx = tentative;
+    Some(merge_or_filters(host, object))
 }
 
 /// Issue #6965: true when `filter` is a self-contained subject DESCRIPTION —
@@ -17075,14 +17127,16 @@ mod tests {
         assert_eq!(ctx.object_pronoun_ref, None, "the pin ends with the clause");
     }
 
-    /// SHAPE: a host phrase with a remainder no arm reads fails closed. Hand of
-    /// Vecna's "equipped creature or a creature you control named Vecna" is an
-    /// honest gap, not a pump of the equipped creature alone. Mantle of
-    /// Leadership's whole-subject host still binds.
+    /// SHAPE: Hand of Vecna's "equipped creature or a creature you control named
+    /// Vecna" is one object chosen as the ability resolves (CR 608.2d), and the
+    /// pump applies to that object. Mantle of Leadership's whole-subject host
+    /// still binds.
     #[test]
-    fn a_host_subject_with_an_unread_remainder_is_a_gap() {
+    fn a_host_or_object_subject_is_a_resolution_choice() {
+        use crate::types::ability::QuantityRef;
+
         let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let trigger_effect = |name: &str, text: &str, keyword: &str, types: &[&str], sub: &str| {
+        let trigger_ability = |name: &str, text: &str, keyword: &str, types: &[&str], sub: &str| {
             let parsed = crate::parser::oracle::parse_oracle_text(
                 text,
                 name,
@@ -17090,22 +17144,55 @@ mod tests {
                 &strings(types),
                 &strings(&[sub]),
             );
-            let execute = parsed.triggers[0].execute.clone().expect("an effect");
-            assert!(execute.sub_ability.is_none(), "{name}: {execute:?}");
-            *execute.effect
+            *parsed.triggers[0].execute.clone().expect("an effect")
         };
-        let vecna = trigger_effect(
+        let vecna = trigger_ability(
             "Hand of Vecna",
             "At the beginning of combat on your turn, equipped creature or a creature you control named Vecna gets +X/+X until end of turn, where X is the number of cards in your hand.\nEquip—Pay 1 life for each card in your hand.\nEquip {2}",
             "Equip",
             &["Legendary", "Artifact"],
             "Equipment",
         );
-        assert!(
-            matches!(&vecna, Effect::Unimplemented { name, .. } if name == UNBOUND_SUBJECT_GAP),
-            "{vecna:?}"
+        assert_eq!(
+            *vecna.effect,
+            Effect::TargetOnly {
+                target: TargetFilter::Or {
+                    filters: vec![
+                        TargetFilter::Typed(
+                            TypedFilter::creature().properties(vec![FilterProp::EquippedBy]),
+                        ),
+                        TargetFilter::Typed(
+                            TypedFilter::creature()
+                                .controller(ControllerRef::You)
+                                .properties(vec![FilterProp::Named {
+                                    name: "vecna".to_string(),
+                                }]),
+                        ),
+                    ],
+                },
+            }
         );
-        let mantle = trigger_effect(
+        assert_eq!(vecna.target_choice_timing, TargetChoiceTiming::Resolution);
+        let grant = vecna.sub_ability.as_deref().expect("the pump");
+        let hand_size = PtValue::Quantity(QuantityExpr::ClampMin {
+            inner: Box::new(QuantityExpr::Ref {
+                qty: QuantityRef::HandSize {
+                    player: PlayerScope::Controller,
+                },
+            }),
+            minimum: 0,
+        });
+        assert_eq!(
+            *grant.effect,
+            Effect::Pump {
+                power: hand_size.clone(),
+                toughness: hand_size,
+                target: TargetFilter::ParentTarget,
+            }
+        );
+        assert_eq!(grant.duration, Some(Duration::UntilEndOfTurn));
+        assert!(grant.sub_ability.is_none(), "{grant:?}");
+        let mantle = trigger_ability(
             "Mantle of Leadership",
             "Flash (You may cast this spell any time you could cast an instant.)\nEnchant creature\nWhenever a creature enters, enchanted creature gets +2/+2 until end of turn.",
             "Enchant",
@@ -17113,8 +17200,9 @@ mod tests {
             "Aura",
         );
         assert!(
-            matches!(&mantle, Effect::PumpAll { target, .. }
-                if target.contains_source_attachment_host()),
+            mantle.sub_ability.is_none()
+                && matches!(&*mantle.effect, Effect::PumpAll { target, .. }
+                    if target.contains_source_attachment_host()),
             "{mantle:?}"
         );
     }

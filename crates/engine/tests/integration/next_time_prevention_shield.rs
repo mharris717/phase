@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use engine::game::combat::AttackTarget;
+use engine::game::game_object::AttachTarget;
 use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::{
@@ -22,6 +23,7 @@ use engine::types::game_state::{
     WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
+use engine::types::keywords::Keyword;
 use engine::types::mana::{ManaColor, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -47,6 +49,7 @@ const PAY_NO_HEED: &str = "Prevent all damage a source of your choice would deal
 const MARTYRS_CAUSE: &str = "Sacrifice a creature: The next time a source of your choice would deal damage to any target this turn, prevent that damage.";
 const SANCTUM_GUARDIAN: &str = "Sacrifice this creature: The next time a source of your choice would deal damage to any target this turn, prevent that damage.";
 const HONORABLE_PASSAGE: &str = "The next time a source of your choice would deal damage to any target this turn, prevent that damage. If damage from a red source is prevented this way, Honorable Passage deals that much damage to the source's controller.";
+const KITHKIN_ARMOR: &str = "Enchant creature\nEnchanted creature can't be blocked by creatures with power 3 or greater.\nSacrifice this Aura: The next time a source of your choice would deal damage to enchanted creature this turn, prevent that damage.";
 const GREATER_REALM: &str = "{1}{W}: The next time a black or red source of your choice would deal damage to you this turn, prevent that damage.";
 const STORY_CIRCLE: &str = "As this enchantment enters, choose a color.\n{W}: The next time a source of your choice of the chosen color would deal damage to you this turn, prevent that damage.";
 const PRISMATIC_CIRCLE: &str = "Cumulative upkeep {1} (At the beginning of your upkeep, put an age counter on this permanent, then sacrifice it unless you pay its upkeep cost for each age counter on it.)\nAs this enchantment enters, choose a color.\n{1}: The next time a source of your choice of the chosen color would deal damage to you this turn, prevent that damage.";
@@ -1479,6 +1482,238 @@ fn a_won_gambit_doubles_one_whole_hit() {
     sweep(&mut runner, P0, source, ManaType::Red);
     assert_quiet(&runner);
     assert_eq!(lives(&runner), [17, 17, 17]);
+}
+
+// ---------------------------------------------------------------------------
+// "To enchanted creature"
+// ---------------------------------------------------------------------------
+
+/// Kithkin Armor (P0's) on `host`.
+fn attach_kithkin_armor(runner: &mut GameRunner, armor: ObjectId, host: ObjectId) {
+    let state = runner.state_mut();
+    state.objects.get_mut(&armor).unwrap().attached_to = Some(AttachTarget::Object(host));
+    state
+        .objects
+        .get_mut(&host)
+        .unwrap()
+        .attachments
+        .push(armor);
+    state.layers_dirty.mark_full();
+}
+
+fn kithkin_armor(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_enchantment_from_oracle(P0, "Kithkin Armor", KITHKIN_ARMOR)
+        .with_subtypes(vec!["Aura"])
+        .id()
+}
+
+fn prodigal_pyromancer(scenario: &mut GameScenario) -> ObjectId {
+    scenario
+        .add_creature_from_oracle(P1, "Prodigal Pyromancer", 1, 1, PRODIGAL_PYROMANCER)
+        .with_color(vec![ManaColor::Red])
+        .id()
+}
+
+/// The kinds of the shields installed on `object` that are not used up.
+fn unspent_on(runner: &GameRunner, object: ObjectId) -> Vec<ShieldKind> {
+    runner.state().objects[&object]
+        .replacement_definitions
+        .iter_all()
+        .filter(|shield| !shield.is_consumed)
+        .map(|shield| shield.shield_kind)
+        .collect()
+}
+
+/// Sacrifice Kithkin Armor. CR 115.10a: nothing is targeted, so no target is asked for.
+fn sacrifice_armor(runner: &mut GameRunner, armor: ObjectId) {
+    announce(runner, P0, armor);
+    assert!(announced_targets(runner).is_empty());
+    assert_eq!(zone_of(runner, armor), Zone::Graveyard);
+}
+
+/// P1 untaps the Pyromancer and deals 1 damage to `target` with it.
+fn ping(runner: &mut GameRunner, pyromancer: ObjectId, target: ObjectId) -> Vec<GameEvent> {
+    runner
+        .state_mut()
+        .objects
+        .get_mut(&pyromancer)
+        .unwrap()
+        .tapped = false;
+    announce(runner, P1, pyromancer);
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::TargetSelection { player: P1, .. }
+    ));
+    act(
+        runner,
+        GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(target)),
+        },
+    );
+    let events = resolve_top(runner);
+    assert_quiet(runner);
+    events
+}
+
+/// CR 303.4m + CR 608.2h: the Aura is sacrificed as a cost, so "enchanted creature" is the creature
+/// it was last on. CR 615.8: one damage event from the chosen source is prevented.
+#[test]
+fn kithkin_armor_prevents_the_next_damage_to_the_creature_it_was_on() {
+    let mut scenario = board();
+    let armor = kithkin_armor(&mut scenario);
+    let host = scenario.add_creature(P0, "Hill Giant", 3, 3).id();
+    let pyromancer = prodigal_pyromancer(&mut scenario);
+    let mut runner = scenario.build();
+    attach_kithkin_armor(&mut runner, armor, host);
+
+    sacrifice_armor(&mut runner, armor);
+    resolve_top(&mut runner);
+    choose_source(&mut runner, pyromancer);
+    assert_quiet(&runner);
+    assert_eq!(unspent_on(&runner, host), [ShieldKind::PreventionOneShot]);
+
+    let events = ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 0);
+    assert_eq!(prevented(&events), 1);
+    assert!(unspent_on(&runner, host).is_empty());
+
+    let events = ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 1);
+    assert_eq!(prevented(&events), 0);
+}
+
+/// Damage to the host from another source, or from the chosen source to another creature, is
+/// dealt and leaves the shield unspent.
+#[test]
+fn kithkin_armor_covers_only_its_host_and_the_chosen_source() {
+    let mut scenario = board();
+    let armor = kithkin_armor(&mut scenario);
+    let host = scenario.add_creature(P0, "Hill Giant", 3, 3).id();
+    let bears = scenario.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let pyromancer = prodigal_pyromancer(&mut scenario);
+    let shock = red_instant(&mut scenario, P2, "Shock", SHOCK);
+    let mut runner = scenario.build();
+    attach_kithkin_armor(&mut runner, armor, host);
+
+    sacrifice_armor(&mut runner, armor);
+    resolve_top(&mut runner);
+    choose_source(&mut runner, pyromancer);
+    assert_quiet(&runner);
+
+    give_priority(&mut runner, P2);
+    runner.cast(shock).target_object(host).commit();
+    resolve_top(&mut runner);
+    assert_quiet(&runner);
+    assert_eq!(damage_on(&runner, host), 2);
+    ping(&mut runner, pyromancer, bears);
+    assert_eq!(damage_on(&runner, bears), 1);
+    assert_eq!(unspent_on(&runner, host), [ShieldKind::PreventionOneShot]);
+
+    let events = ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 2);
+    assert_eq!(prevented(&events), 1);
+    assert!(unspent_on(&runner, host).is_empty());
+}
+
+/// CR 400.7: the returned Hill Giant is a new object that Kithkin Armor was never on.
+#[test]
+fn kithkin_armor_does_not_protect_a_host_blinked_in_response() {
+    let mut scenario = board();
+    let armor = kithkin_armor(&mut scenario);
+    let host = scenario.add_creature(P0, "Hill Giant", 3, 3).id();
+    let pyromancer = prodigal_pyromancer(&mut scenario);
+    let cloudshift = scenario
+        .add_spell_to_hand_from_oracle(P0, "Cloudshift", true, CLOUDSHIFT)
+        .id();
+    let mut runner = scenario.build();
+    attach_kithkin_armor(&mut runner, armor, host);
+    let before = runner.state().objects[&host].incarnation;
+
+    sacrifice_armor(&mut runner, armor);
+    runner.cast(cloudshift).target_object(host).commit();
+    assert_eq!(runner.state().stack.len(), 2);
+    resolve_top(&mut runner);
+    assert_eq!(runner.state().stack.len(), 1);
+    assert_eq!(zone_of(&runner, host), Zone::Battlefield);
+    assert!(runner.state().objects[&host].incarnation > before);
+
+    resolve_top(&mut runner);
+    assert_quiet(&runner);
+    assert!(unspent_on(&runner, host).is_empty());
+
+    let events = ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 1);
+    assert_eq!(prevented(&events), 0);
+}
+
+/// The creature stays known in a save made while the source is being chosen.
+#[test]
+fn kithkin_armor_source_choice_survives_a_save() {
+    let mut scenario = board();
+    let armor = kithkin_armor(&mut scenario);
+    let host = scenario.add_creature(P0, "Hill Giant", 3, 3).id();
+    let pyromancer = prodigal_pyromancer(&mut scenario);
+    let mut runner = scenario.build();
+    attach_kithkin_armor(&mut runner, armor, host);
+
+    sacrifice_armor(&mut runner, armor);
+    resolve_top(&mut runner);
+    assert!(offered_sources(&runner).contains(&pyromancer));
+    let mut runner = reload(runner);
+    choose_source(&mut runner, pyromancer);
+    assert_quiet(&runner);
+
+    let events = ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 0);
+    assert_eq!(prevented(&events), 1);
+    ping(&mut runner, pyromancer, host);
+    assert_eq!(damage_on(&runner, host), 1);
+}
+
+/// CR 115.10a + CR 702.18a: shroud stops Shock from targeting the creature, and doesn't stop
+/// Kithkin Armor, which targets nothing.
+#[test]
+fn kithkin_armor_protects_a_host_with_shroud() {
+    let mut scenario = board();
+    let armor = kithkin_armor(&mut scenario);
+    let host = scenario
+        .add_creature(P0, "Hill Giant", 3, 3)
+        .with_keyword(Keyword::Shroud)
+        .id();
+    let other = scenario.add_creature(P0, "Craw Wurm", 6, 4).id();
+    let shock = red_instant(&mut scenario, P0, "Shock", SHOCK);
+    let source = pyrohemia(&mut scenario, P1);
+    let mut runner = scenario.build();
+    attach_kithkin_armor(&mut runner, armor, host);
+
+    let card_id = runner.state().objects[&shock].card_id;
+    act(
+        &mut runner,
+        GameAction::CastSpell {
+            object_id: shock,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        },
+    );
+    let offered = choose_target(&mut runner, TargetRef::Player(P1));
+    assert!(offered.contains(&TargetRef::Object(other)));
+    assert!(!offered.contains(&TargetRef::Object(host)));
+    resolve_top(&mut runner);
+    assert_quiet(&runner);
+
+    sacrifice_armor(&mut runner, armor);
+    resolve_top(&mut runner);
+    choose_source(&mut runner, source);
+    assert_quiet(&runner);
+
+    pyrohemia_hit(&mut runner, source);
+    assert_eq!(damage_on(&runner, host), 0);
+    assert_eq!(damage_on(&runner, other), 1);
+    pyrohemia_hit(&mut runner, source);
+    assert_eq!(damage_on(&runner, host), 1);
+    assert_eq!(damage_on(&runner, other), 2);
 }
 
 // ---------------------------------------------------------------------------

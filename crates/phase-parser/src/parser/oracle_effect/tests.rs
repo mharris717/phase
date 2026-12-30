@@ -86732,7 +86732,7 @@ fn defend_the_hearth_prevent_binds_to_bare_players_recipient() {
 /// the single authority the stack-time slot builder consults.
 #[test]
 fn prevent_recipient_scope_classification() {
-    let rows: [(&str, EffectScope, bool, Option<MultiTargetSpec>); 9] = [
+    let rows: [(&str, EffectScope, bool, Option<MultiTargetSpec>); 8] = [
         (
             "Prevent all damage that would be dealt to target creature this turn.",
             EffectScope::Single,
@@ -86765,12 +86765,6 @@ fn prevent_recipient_scope_classification() {
         ),
         (
             "Prevent all combat damage that would be dealt to creatures you control this turn.",
-            EffectScope::All,
-            false,
-            None,
-        ),
-        (
-            "Prevent the next 1 damage that would be dealt to enchanted creature this turn.",
             EffectScope::All,
             false,
             None,
@@ -86812,6 +86806,38 @@ fn prevent_recipient_scope_classification() {
         );
         assert_eq!(clause.multi_target, count, "{text}");
     }
+
+    // CR 303.4m + CR 115.10a: "enchanted creature" is one object and no target. The
+    // `Resolution` timing, not the filter, keeps it out of the announced targets.
+    let host = parse_effect_chain(
+        "Prevent the next 1 damage that would be dealt to enchanted creature this turn.",
+        AbilityKind::Spell,
+    );
+    assert!(
+        matches!(
+            &*host.effect,
+            Effect::PreventDamage {
+                target,
+                recipient_scope: EffectScope::Single,
+                ..
+            } if target.contains_source_attachment_host()
+        ),
+        "{:?}",
+        host.effect
+    );
+    let fylgja = parse_oracle_text(
+        "Enchant creature\nThis Aura enters with four healing counters on it.\nRemove a healing counter from this Aura: Prevent the next 1 damage that would be dealt to enchanted creature this turn.\n{2}{W}: Put a healing counter on this Aura.",
+        "Fylgja",
+        &["Enchant".to_string()],
+        &["Enchantment".to_string()],
+        &["Aura".to_string()],
+    );
+    let shield = fylgja
+        .abilities
+        .iter()
+        .find(|ability| matches!(&*ability.effect, Effect::PreventDamage { .. }))
+        .expect("Fylgja's prevention ability");
+    assert_eq!(shield.target_choice_timing, TargetChoiceTiming::Resolution);
 
     // Singular references are `Single` but mint no slot: Gideon's printed-name
     // self-reference and Energy Arc's frozen tracked set.

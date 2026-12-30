@@ -433,7 +433,9 @@ pub fn resolve(
     // objects/players chosen when the spell was cast or the ability activated.
     // The single authority on whether an effect declares a slot is
     // `extract_target_filter_from_effect` (the same predicate that mints the
-    // target slot), so this can never disagree with targeting.
+    // target slot), so this can never disagree with targeting. The source's
+    // attachment host ("enchanted creature", CR 303.4m) also answers here: it is not
+    // announced (CR 115.10a) but bound into `targets` as the ability resolves.
     let declared_recipient =
         crate::types::ability::extract_target_filter_from_effect(&ability.effect).is_some();
 

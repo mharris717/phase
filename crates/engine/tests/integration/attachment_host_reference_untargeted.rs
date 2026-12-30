@@ -14,6 +14,8 @@
 //!
 //! Oracle text below is verbatim from Scryfall `cards/named`.
 
+use std::collections::HashSet;
+
 use engine::game::combat::AttackTarget;
 use engine::game::game_object::AttachTarget;
 use engine::game::object_reads::Reader;
@@ -112,6 +114,9 @@ const BLUDGEON_BRAWL: &str = "Each noncreature, non-Equipment artifact is an Equ
 const BONESPLITTER: &str = "Equipped creature gets +2/+0.\nEquip {1}";
 const GENJU_OF_THE_CEDARS: &str = "Enchant Forest\n{2}: Enchanted Forest becomes a 4/4 green Spirit creature until end of turn. It's still a land.\nWhen enchanted Forest is put into a graveyard, you may return this card from your graveyard to your hand.";
 const UNSUMMON: &str = "Return target creature to its owner's hand.";
+const HAND_OF_VECNA: &str = "At the beginning of combat on your turn, equipped creature or a creature you control named Vecna gets +X/+X until end of turn, where X is the number of cards in your hand.\nEquip—Pay 1 life for each card in your hand.\nEquip {2}";
+const DISENCHANT: &str = "Destroy target artifact or enchantment.";
+const SHOCK: &str = "Shock deals 2 damage to any target.";
 
 fn free_cost() -> ManaCost {
     ManaCost::Cost {
@@ -190,7 +195,7 @@ fn ability_index(runner: &GameRunner, source: ObjectId, pick: fn(&Effect) -> boo
 struct Drive {
     ward_after_cast: usize,
     /// Every distinct ward trigger the host put on the stack during the drive.
-    ward_triggers: std::collections::HashSet<ObjectId>,
+    ward_triggers: HashSet<ObjectId>,
 }
 
 impl Drive {
@@ -4262,4 +4267,252 @@ fn genju_of_the_cedars_animates_only_its_own_forest() {
             .contains(&CoreType::Creature)
     });
     assert_eq!(animated, [true, false]);
+}
+
+// --- The host or another object, one of them (Hand of Vecna) ---
+
+/// Vecna, the token of The Book of Vile Darkness.
+fn vecna(sc: &mut GameScenario, controller: PlayerId) -> ObjectId {
+    sc.add_creature(controller, "Vecna", 8, 8)
+        .as_legendary()
+        .with_subtypes(vec!["Zombie", "God"])
+        .with_keyword(Keyword::Indestructible)
+        .id()
+}
+
+/// P0's Hand of Vecna before combat, with cards to draw for both players.
+fn hand_of_vecna_scenario() -> (GameScenario, ObjectId) {
+    let mut sc = GameScenario::new();
+    sc.at_phase(Phase::PreCombatMain);
+    sc.with_library_top(P0, &["Card D", "Card E", "Card F"]);
+    sc.with_library_top(P1, &["Card G", "Card H", "Card I"]);
+    let hand = equipment_on_battlefield(&mut sc, "Hand of Vecna", HAND_OF_VECNA);
+    (sc, hand)
+}
+
+/// Hand of Vecna attached to `host`, if any, with its trigger on the stack. CR 115.10a: the
+/// trigger has no target, and none was asked for.
+fn hand_of_vecna_triggered(sc: GameScenario, hand: ObjectId, host: Option<ObjectId>) -> GameRunner {
+    let mut runner = sc.build();
+    if let Some(host) = host {
+        attach(&mut runner, hand, host);
+    }
+    runner.advance_to_phase(Phase::BeginCombat);
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { player: P0 }
+        ),
+        "got {:?}",
+        runner.state().waiting_for
+    );
+    assert!(
+        trigger_on_stack(runner.state(), hand),
+        "reach: the trigger is on the stack"
+    );
+    assert_eq!(runner.state().stack.len(), 1);
+    let trigger = runner
+        .state()
+        .stack
+        .last()
+        .and_then(|entry| entry.ability());
+    assert!(trigger.expect("an ability").targets.is_empty());
+    runner
+}
+
+/// Resolve down to P0's choice and return the creatures it offers.
+fn offered_by_hand_of_vecna(runner: &mut GameRunner, hand: ObjectId) -> HashSet<ObjectId> {
+    drive_until(runner, hand, false, |r| {
+        matches!(
+            r.state().waiting_for,
+            WaitingFor::ChooseFromZoneChoice { .. }
+        )
+    });
+    let WaitingFor::ChooseFromZoneChoice {
+        player,
+        cards,
+        count,
+        ..
+    } = &runner.state().waiting_for
+    else {
+        unreachable!()
+    };
+    assert_eq!(*player, P0);
+    assert_eq!(*count, 1);
+    cards.iter().copied().collect()
+}
+
+fn choose_for_hand_of_vecna(runner: &mut GameRunner, hand: ObjectId, chosen: ObjectId) {
+    runner
+        .act(GameAction::SelectCards {
+            cards: vec![chosen],
+        })
+        .expect("an offered creature");
+    drive_until(runner, hand, false, stack_settled);
+}
+
+fn cards_in_hand(runner: &GameRunner, player: PlayerId) -> usize {
+    runner.state().players[player.0 as usize].hand.len()
+}
+
+/// CR 608.2d: with the equipped creature and a Vecna, the controller chooses one as the trigger
+/// resolves, and only that one gets the bonus, until end of turn.
+#[test]
+fn hand_of_vecna_pumps_the_one_creature_its_controller_chooses() {
+    for choose_vecna in [true, false] {
+        let (mut sc, hand) = hand_of_vecna_scenario();
+        sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+        let bears = sc.add_creature(P0, "Grizzly Bears", 2, 2).id();
+        let vecna = vecna(&mut sc, P0);
+        sc.add_creature(P0, "Hill Giant", 3, 3);
+        let mut runner = hand_of_vecna_triggered(sc, hand, Some(bears));
+
+        assert_eq!(
+            offered_by_hand_of_vecna(&mut runner, hand),
+            HashSet::from([bears, vecna])
+        );
+        let chosen = if choose_vecna { vecna } else { bears };
+        choose_for_hand_of_vecna(&mut runner, hand, chosen);
+        let expected = if choose_vecna {
+            [(2, 2), (11, 11)]
+        } else {
+            [(5, 5), (8, 8)]
+        };
+        assert_eq!([bears, vecna].map(|id| size(&runner, id)), expected);
+
+        into_next_turn(&mut runner, hand);
+        assert_eq!([bears, vecna].map(|id| size(&runner, id)), [(2, 2), (8, 8)]);
+    }
+}
+
+/// With one creature to choose there is no prompt, and an equipped Vecna is one creature.
+#[test]
+fn hand_of_vecna_pumps_its_only_candidate_once_without_asking() {
+    // The equipped creature alone.
+    let (mut sc, hand) = hand_of_vecna_scenario();
+    sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+    let bears = sc.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let giant = sc.add_creature(P0, "Hill Giant", 3, 3).id();
+    let mut runner = hand_of_vecna_triggered(sc, hand, Some(bears));
+    drive_until(&mut runner, hand, false, stack_settled);
+    assert_eq!(size(&runner, bears), (5, 5));
+    assert_eq!(size(&runner, giant), (3, 3));
+
+    for equipped in [false, true] {
+        let (mut sc, hand) = hand_of_vecna_scenario();
+        sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+        let vecna = vecna(&mut sc, P0);
+        let giant = sc.add_creature(P0, "Hill Giant", 3, 3).id();
+        let mut runner = hand_of_vecna_triggered(sc, hand, equipped.then_some(vecna));
+        drive_until(&mut runner, hand, false, stack_settled);
+        assert_eq!(size(&runner, vecna), (11, 11), "equipped: {equipped}");
+        assert_eq!(size(&runner, giant), (3, 3), "equipped: {equipped}");
+    }
+}
+
+/// CR 608.2h: X is counted once, as the trigger resolves.
+#[test]
+fn hand_of_vecna_counts_the_hand_as_it_resolves_and_never_again() {
+    let (mut sc, hand) = hand_of_vecna_scenario();
+    sc.with_cards_in_hand(P0, &["Card A"]);
+    let bears = sc.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let [in_response, later] = [(); 2].map(|()| {
+        sc.add_spell_to_hand_from_oracle(P0, "Shock", true, SHOCK)
+            .with_mana_cost(free_cost())
+            .id()
+    });
+    let mut runner = hand_of_vecna_triggered(sc, hand, Some(bears));
+    assert_eq!(cards_in_hand(&runner, P0), 3);
+
+    let _ = runner.cast(in_response).target_player(P1).commit();
+    assert_eq!(cards_in_hand(&runner, P0), 2);
+    assert_eq!(runner.state().stack.len(), 2);
+    drive_until(&mut runner, hand, false, stack_settled);
+    assert_eq!(size(&runner, bears), (4, 4));
+
+    let _ = runner.cast(later).target_player(P1).commit();
+    drive_until(&mut runner, hand, false, stack_settled);
+    assert_eq!(cards_in_hand(&runner, P0), 1);
+    assert_eq!(size(&runner, bears), (4, 4));
+}
+
+/// "A creature you control named Vecna": an opponent's Vecna is no candidate, nor is a creature
+/// Hand of Vecna isn't attached to.
+#[test]
+fn hand_of_vecna_with_no_candidate_does_nothing() {
+    let (mut sc, hand) = hand_of_vecna_scenario();
+    sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+    let bears = sc.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let theirs = vecna(&mut sc, P1);
+    let mut runner = hand_of_vecna_triggered(sc, hand, None);
+    drive_until(&mut runner, hand, false, stack_settled);
+    assert_eq!(size(&runner, bears), (2, 2));
+    assert_eq!(size(&runner, theirs), (8, 8));
+    let equipment = &runner.state().objects[&hand];
+    assert_eq!(equipment.zone, Zone::Battlefield);
+    assert_eq!(equipment.attached_to, None);
+}
+
+/// CR 115.10a + CR 702.11b: nothing is targeted, so an opponent's equipped creature with hexproof
+/// may be chosen.
+#[test]
+fn hand_of_vecna_may_pump_an_opponents_hexproof_host() {
+    let (mut sc, hand) = hand_of_vecna_scenario();
+    sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+    let theirs = sc
+        .add_creature(P1, "Grizzly Bears", 2, 2)
+        .with_keyword(Keyword::Hexproof)
+        .id();
+    let vecna = vecna(&mut sc, P0);
+    let mut runner = hand_of_vecna_triggered(sc, hand, Some(theirs));
+    assert!(
+        runner.state().objects[&theirs].has_keyword(&Keyword::Hexproof),
+        "reach: the host has hexproof"
+    );
+
+    assert_eq!(
+        offered_by_hand_of_vecna(&mut runner, hand),
+        HashSet::from([theirs, vecna])
+    );
+    choose_for_hand_of_vecna(&mut runner, hand, theirs);
+    assert_eq!(size(&runner, theirs), (5, 5));
+    assert_eq!(size(&runner, vecna), (8, 8));
+}
+
+/// CR 608.2h: Hand of Vecna is destroyed in response, and the creature it was on is still the
+/// equipped creature.
+#[test]
+fn hand_of_vecna_destroyed_in_response_still_offers_its_last_host() {
+    let (mut sc, hand) = hand_of_vecna_scenario();
+    sc.with_cards_in_hand(P0, &["Card A", "Card B", "Card C"]);
+    let bears = sc.add_creature(P0, "Grizzly Bears", 2, 2).id();
+    let vecna = vecna(&mut sc, P0);
+    let disenchant = sc
+        .add_spell_to_hand_from_oracle(P1, "Disenchant", true, DISENCHANT)
+        .with_mana_cost(free_cost())
+        .id();
+    let mut runner = hand_of_vecna_triggered(sc, hand, Some(bears));
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { player: P1 }
+        ),
+        "got {:?}",
+        runner.state().waiting_for
+    );
+    p1_responds(&mut runner, disenchant, hand);
+    assert_eq!(runner.state().objects[&hand].zone, Zone::Graveyard);
+    assert!(
+        trigger_on_stack(runner.state(), hand),
+        "reach: the trigger is still on the stack"
+    );
+
+    assert_eq!(
+        offered_by_hand_of_vecna(&mut runner, hand),
+        HashSet::from([bears, vecna])
+    );
+    choose_for_hand_of_vecna(&mut runner, hand, bears);
+    assert_eq!(size(&runner, bears), (5, 5));
+    assert_eq!(size(&runner, vecna), (8, 8));
 }
