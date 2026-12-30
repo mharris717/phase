@@ -61,21 +61,20 @@ use crate::parser::oracle_static::{
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{filter_grammar_any, CardTypeSetSource, FilterGrammarNode};
 use crate::types::ability::{
-    is_oneshot_target_source_prevent_shape, AbilityCondition, AbilityCost, AbilityDefinition,
-    AbilityKind, AttachCardinality, AttachSelection, AttachmentReferent, BounceSelection,
-    CardSelectionMode, CategoryChooserScope, ChoiceType, Chooser, CoinFlipCall, CoinFlipResult,
-    CoinFlipRun, ContinuousEffectOnset, ContinuousModification, ControlWindow, ControllerRef,
-    CopyRetargetPermission, CountBinding, CountScope, CounterAdjustment, CounterKindChooser,
-    CounterKindDomain, DigSource, DoorLockOp, Duration, Effect, EffectScope, ExtraPhaseAnchor,
-    ExtraPhaseRecipient, FaceDownProfile, FilterProp, ForceBlockAttackerRef, GrantedAbilityScope,
-    LibraryPosition, LibraryShuffleMode, MultiTargetSpec, ObjectScope, ObjectSelectionCardinality,
-    ObjectSelectionEligibility, OutsideGameSourcePool, PerPlayerScope, PlayerFilter,
-    PlayerRelation, PlayerScope, PossessionAxis, PreventionAmount, PreventionScope, PtStat,
-    PtValue, QuantityExpr, QuantityRef, ReassembleControlMode, ReturnResultReadSpec,
-    SearchSelectionConstraint, SearchZoneSelection, StaticDefinition, StickerTicketCostPayment,
-    TapCreaturesRequirement, TapStateChange, TargetChoiceTiming, TargetFilter, TargetSelectionMode,
-    ThisWayCause, TokenAttackDestination, TypeFilter, TypedFilter, ZoneChoiceCandidateSource,
-    ZoneOwner, ZoneRef,
+    AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, AttachCardinality,
+    AttachSelection, AttachmentReferent, BounceSelection, CardSelectionMode, CategoryChooserScope,
+    ChoiceType, Chooser, CoinFlipCall, CoinFlipResult, CoinFlipRun, ContinuousEffectOnset,
+    ContinuousModification, ControlWindow, ControllerRef, CopyRetargetPermission, CountBinding,
+    CountScope, CounterAdjustment, CounterKindChooser, CounterKindDomain, DigSource, DoorLockOp,
+    Duration, Effect, EffectScope, ExtraPhaseAnchor, ExtraPhaseRecipient, FaceDownProfile,
+    FilterProp, ForceBlockAttackerRef, GrantedAbilityScope, LibraryPosition, LibraryShuffleMode,
+    MultiTargetSpec, ObjectScope, ObjectSelectionCardinality, ObjectSelectionEligibility,
+    OutsideGameSourcePool, PerPlayerScope, PlayerFilter, PlayerRelation, PlayerScope,
+    PossessionAxis, PreventionAmount, PreventionScope, PtStat, PtValue, QuantityExpr, QuantityRef,
+    ReassembleControlMode, ReturnResultReadSpec, SearchSelectionConstraint, SearchZoneSelection,
+    StaticDefinition, StickerTicketCostPayment, TapCreaturesRequirement, TapStateChange,
+    TargetChoiceTiming, TargetFilter, TargetSelectionMode, ThisWayCause, TokenAttackDestination,
+    TypeFilter, TypedFilter, ZoneChoiceCandidateSource, ZoneOwner, ZoneRef,
 };
 use crate::types::ability::{ChoiceRepetition, DistributedZoneChoice};
 use crate::types::card_type::CoreType;
@@ -11153,41 +11152,14 @@ fn parse_prevent_effect_with_context(
         return Effect::unimplemented(PREVENT_UNCONSUMED_QUANTITY_GAP, text);
     };
 
-    // CR 609.7 + CR 615.2: prevention scoped to a chosen source (a targeted
-    // spell). "Prevent all damage target instant or sorcery spell would deal
-    // this turn" (Dromoka's Command) restricts the shield to a SINGLE chosen
-    // source object, not a blanket recipient-scoped prevent-all. When this
-    // matches, the recipient `target` collapses to `Any` and the source scope
-    // is carried as the `damage_source_filter`.
-    if let Some(source_filter) = parse_prevent_source_scope(text, &lower) {
-        // CR 609.7a: the source is chosen when the effect is created and applies
-        // even after the spell leaves the stack. The chosen spell lands in
-        // `ability.targets[0]` (the recipient `Any` surfaces no slot), so the
-        // shield captures it via `ParentTargetSlot { index: 0 }`.
-        return Effect::PreventDamage {
-            amount,
-            amount_dynamic: amount_dynamic.clone(),
-            target: TargetFilter::Any,
-            recipient_scope: EffectScope::Single,
-            scope,
-            damage_source_filter: Some(TargetFilter::And {
-                filters: vec![TargetFilter::ParentTargetSlot { index: 0 }, source_filter],
-            }),
-            prevention_duration,
-            lifetime: crate::types::ability::RedirectionLifetime::Continuous,
-        };
-    }
-
-    // CR 609.7 + CR 615.2: "prevent all [combat] damage that would be dealt
-    // [this turn] by target <source> [this turn]" names the chosen object as the
-    // damage SOURCE, so it lowers to the same source-scoped shape as the
-    // "target <source> would deal" wording. It must never fall through to the
-    // recipient-scoped `target` below.
-    if let Some(dealt_by) = parse_prevent_dealt_by_target_source(text, &lower) {
-        return match dealt_by {
+    // CR 609.7 + CR 615.2: a "target <source>" named as what deals the damage is the
+    // shield's SOURCE, chosen into this instruction's target slot. It must never fall
+    // through to the recipient-scoped `target` below.
+    if let Some(declared_source) = parse_prevent_declared_source(text, &lower) {
+        return match declared_source {
             Ok(source_filter) => Effect::PreventDamage {
                 amount,
-                amount_dynamic: amount_dynamic.clone(),
+                amount_dynamic,
                 target: TargetFilter::Any,
                 recipient_scope: EffectScope::Single,
                 scope,
@@ -11361,34 +11333,30 @@ pub(crate) const PREVENT_RECIPIENT_TARGET_ROLE_GAP: &str = "prevent_damage_recip
 /// spell route so a weaker priority cannot re-read the line with X as 0.
 pub(crate) const PREVENT_UNCONSUMED_QUANTITY_GAP: &str = "prevent_damage_unconsumed_quantity";
 
-/// Gap for a bidirectional prevent whose "to" half names a declared "target
-/// <X>" recipient; no representation scopes both halves to the one chosen
-/// object yet.
+/// Gap for "prevent ... dealt to and dealt by target <X>" followed by text neither half
+/// can carry.
 pub(crate) const BIDIRECTIONAL_PREVENT_DECLARED_TARGET_GAP: &str =
     "bidirectional_prevent_declared_target";
 
-/// CR 609.7 + CR 615.2: Recognize the passive source-scoped prevent wording
-/// "... that would be dealt [this turn] by target `<source>` [this turn]"
-/// (Kor Haven, Hidden Retreat, Benalish Missionary). Returns `None` when the
-/// clause does not name a declared "by target" source, so the recipient and
-/// untargeted "by <source>" paths keep handling it.
+/// CR 609.7 + CR 615.2: the declared damage source of a prevention, in either printed voice:
+/// - "damage target `<source>` would deal [this turn]" (Dromoka's Command, Resistance Fighter);
+/// - "damage that would be dealt [this turn] by target `<source>` [this turn]" (Kor Haven,
+///   Horn of Deafening).
 ///
-/// On a match, the declared source is parsed by the shared
-/// `parse_declared_damage_source_target` authority (the same one the
-/// replacement surface uses), which binds it to target slot 0 and keeps every
-/// property of the noun phrase ("blocked creature", "instant or sorcery spell").
-///
-/// `Err(fragment)` means the wording was recognized but cannot lower faithfully,
-/// so the caller must fail closed rather than emit a recipient shape:
-/// - a bare "target creature" source lowers to exactly the shape
-///   `is_oneshot_target_source_prevent_shape` classifies as the CR 615.3
-///   "the next time" one-shot (Awe Strike), which would consume after a single
-///   damage event instead of preventing all of it for the turn;
-/// - trailing text after the source phrase that is not the "this turn" window.
-fn parse_prevent_dealt_by_target_source<'a>(
+/// `None` when no single "target `<source>`" deals the damage, so the recipient and
+/// untargeted "by `<source>`" paths keep handling the clause. `Err(fragment)` when the
+/// passive voice names one but goes on with text this shield cannot carry.
+fn parse_prevent_declared_source<'a>(
     text: &'a str,
     lower: &str,
 ) -> Option<Result<TargetFilter, &'a str>> {
+    if let Some((before, after)) = split_once_on_lower(text, lower, " would deal") {
+        let before_lower = before.to_lowercase();
+        let (_, source_text) = split_once_on_lower(before, &before_lower, "damage ")?;
+        let (rem, source_filter) = parse_declared_damage_source_target(source_text).ok()?;
+        return (rem.trim().is_empty() && is_prevention_window_tail(after))
+            .then_some(Ok(source_filter));
+    }
     let (_, after_dealt) = split_once_on_lower(text, lower, " dealt ")?;
     let after_dealt_lower = after_dealt.to_lowercase();
     let (_, source_text) = nom_on_lower(after_dealt, &after_dealt_lower, |i| {
@@ -11396,25 +11364,20 @@ fn parse_prevent_dealt_by_target_source<'a>(
     })?;
     let source_lower = source_text.to_lowercase();
     nom_on_lower(source_text, &source_lower, |i| {
-        value((), peek(tag("target "))).parse(i)
+        peek(nom_target::parse_declared_target_prefix).parse(i)
     })?;
-    let Ok((rem, source_filter)) = parse_declared_damage_source_target(source_text) else {
-        return Some(Err(text));
-    };
-    let rem_lower = rem.trim().to_lowercase();
-    let trailing_is_window = all_consuming(terminated(
-        opt(tag::<_, _, OracleError<'_>>("this turn")),
-        opt(tag(".")),
-    ))
-    .parse(rem_lower.as_str())
-    .is_ok();
-    Some(
-        if trailing_is_window && !is_oneshot_target_source_prevent_shape(&source_filter) {
-            Ok(source_filter)
-        } else {
-            Err(text)
-        },
-    )
+    Some(match parse_declared_damage_source_target(source_text) {
+        Ok((rem, source_filter)) if is_prevention_window_tail(rem) => Ok(source_filter),
+        _ => Err(text),
+    })
+}
+
+/// True when nothing but the shield's own "this turn" window is left of a prevention clause.
+pub(super) fn is_prevention_window_tail(tail: &str) -> bool {
+    let tail = tail.trim().to_lowercase();
+    let parsed: OracleResult<'_, _> =
+        all_consuming(terminated(opt(tag("this turn")), opt(tag(".")))).parse(tail.as_str());
+    parsed.is_ok()
 }
 
 /// CR 615.2 + CR 609.7b: the descriptor between "that" and "would deal"
@@ -11473,65 +11436,6 @@ fn parse_prevent_damage_source_filter(_text: &str, lower: &str) -> Option<Target
     let subject = nom_primitives::split_once_on(subject, " this turn")
         .map_or(subject, |(_, (source, _))| source.trim());
     crate::parser::oracle_replacement::parse_damage_source_subject_filter(subject)
-}
-
-/// CR 609.7 + CR 615.2: Detect the source-scoped prevent form — "prevent
-/// [all/the next N] damage **target `<source>`** would deal this turn"
-/// (Dromoka's Command: "Prevent all damage target instant or sorcery spell
-/// would deal this turn").
-///
-/// This is distinct from the recipient form ("...damage **to** target
-/// creature"), which the caller already handles. The disambiguator is the
-/// trailing `" would deal"` clause: a source-scoped prevent names what the
-/// chosen object *deals*, whereas the recipient form names what is dealt *to*
-/// the target. We isolate the region before `" would deal"`, take the source
-/// descriptor after `"target "` (both via the `split_once_on_lower` combinator
-/// bridge — `take_until`+`tag`, never ad-hoc string dispatch), and run
-/// `parse_target` on it. We accept ONLY when the parsed filter resolves to a
-/// choosable stack source (a spell on the stack) — `parse_target` is the
-/// detector.
-///
-/// Returns the parsed `<source>` filter (e.g. an `Or`/`And` of stack-spell
-/// `Typed` legs) on match, or `None` to fall through to the recipient/by-source
-/// logic.
-fn parse_prevent_source_scope(text: &str, lower: &str) -> Option<TargetFilter> {
-    // Isolate the slice that precedes " would deal" (the source phrase region).
-    // `split_once_on_lower` composes `take_until`+`tag` internally and returns
-    // original-case slices, so the borrowed remainder escapes cleanly.
-    let (before_would_deal, _) = split_once_on_lower(text, lower, " would deal")?;
-    // Within that region, the source descriptor follows the "target " keyword.
-    let region_lower = before_would_deal.to_lowercase();
-    let (_, source_descriptor) = split_once_on_lower(before_would_deal, &region_lower, "target ")?;
-    let (source_filter, rem) = parse_target(source_descriptor);
-    // The candidate must consume the entire source descriptor and resolve to a
-    // choosable spell on the stack — otherwise this is not the source-scoped
-    // form (e.g. "target creature" recipient).
-    if rem.trim().is_empty() && filter_is_choosable_stack_source(&source_filter) {
-        Some(source_filter)
-    } else {
-        None
-    }
-}
-
-/// CR 609.7a: A source-scope prevent's chosen source must be a choosable object
-/// on the stack — a spell (`StackSpell`, or a `Typed` filter scoped `InZone
-/// Stack`), possibly wrapped in `And`/`Or`/`Not` (e.g. "instant or sorcery
-/// spell" → `Or` of two stack-spell legs). Mirrors `targeting.rs`'s
-/// `filter_targets_stack_spells`, kept local so the parser stays dependency-free
-/// of the runtime targeting module.
-fn filter_is_choosable_stack_source(filter: &TargetFilter) -> bool {
-    match filter {
-        TargetFilter::StackSpell => true,
-        TargetFilter::Typed(tf) => tf
-            .properties
-            .iter()
-            .any(|p| matches!(p, FilterProp::InZone { zone } if *zone == Zone::Stack)),
-        TargetFilter::And { filters } | TargetFilter::Or { filters } => {
-            filters.iter().any(filter_is_choosable_stack_source)
-        }
-        TargetFilter::Not { filter } => filter_is_choosable_stack_source(filter),
-        _ => false,
-    }
 }
 
 /// CR 113.3 + CR 604.1: Parse "gain `<quoted ability>`" / `"gain "<...>" until
@@ -35829,8 +35733,10 @@ mod tests {
             damage_source_filter.is_some(),
             "the dealt-by emitter scopes the shield to its source, got {effect:?}"
         );
+        // Synthetic: "by target ... to ...". Printed cards with both roles use another
+        // order (Stonewise Fortifier, Ria Ivor).
         assert_gap(
-            "Prevent the next X damage that would be dealt by target creature this turn.",
+            "Prevent the next X damage that would be dealt by target creature to you this turn.",
             PREVENT_DEALT_BY_TARGET_GAP,
         );
 

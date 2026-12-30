@@ -34,18 +34,18 @@ fn resolve_and_prune_stack_spell_legs(
 
 /// CR 614.1a: Resolve a damage source filter, replacing dynamic references
 /// (e.g., `IsChosenColor`, `ParentTargetSlot`) with concrete values from the
-/// source object's state and the ability's chosen targets.
+/// source object's state and the ability's chosen targets. A prevention whose source is
+/// a target goes through [`target_bound_source`] instead.
 pub(crate) fn resolve_source_filter(
     filter: &TargetFilter,
     state: &GameState,
     ability: &ResolvedAbility,
 ) -> TargetFilter {
     let source_id = ability.source_id;
-    let ability_targets = ability.targets.as_slice();
     match filter {
-        // CR 609.7a: a cast-time-chosen source object ("target instant or
-        // sorcery spell") is captured into a SpecificObject shield so it
-        // persists after the spell leaves the stack. The slot is resolved from
+        // CR 609.7a: a redirection's targeted source is captured into a
+        // SpecificObject shield, so the shield outlives the source's zone. The
+        // slot is resolved from
         // the chain root (CR 608.2c), not the node's locally-propagated targets.
         // CR 608.2b + CR 400.7: a slot whose target was illegal as the ability
         // resolved, or whose object left and returned, captures no source.
@@ -140,15 +140,37 @@ pub(crate) fn resolve_source_filter(
             }
             TargetFilter::Typed(resolved)
         }
-        // CR 608.2c + CR 615: a bare ParentTarget damage-source filter (the "by"
-        // half of a bidirectional Maze-of-Ith-class shield) captures the same
-        // object the parent's own instruction selected, exactly like
-        // ParentTargetSlot but without an explicit index. Issue #1094.
-        TargetFilter::ParentTarget => crate::game::effects::first_object_target(ability_targets)
-            .map(|id| TargetFilter::SpecificObject { id })
-            .unwrap_or(TargetFilter::None),
         _ => filter.clone(),
     }
+}
+
+/// CR 609.7a + CR 115.1: the object a target names as the prevented damage's source.
+/// `None` when the source is not a target; `Some(None)` when that target is no longer legal
+/// (CR 608.2b), so nothing is prevented.
+fn target_bound_source(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    source_filter: &TargetFilter,
+) -> Option<Option<ObjectIncarnationRef>> {
+    let declares_source =
+        crate::types::ability::damage_replacement_source_slot_filter(&ability.effect).is_some();
+    let target = if declares_source && ability.reads_chosen_group.is_some() {
+        // CR 608.2c: "that creature" (Dazzling Reflection) is the root's first target.
+        crate::game::targeting::resolve_live_parent_slot_from_root(state, ability, 0)
+    } else if declares_source || matches!(source_filter, TargetFilter::ParentTarget) {
+        // An instruction with its own target ("another target creature", Falling Timber)
+        // reads that one, not the first target of the spell.
+        ability.live_object_targets(state).into_iter().next()
+    } else {
+        return None;
+    };
+    Some(match target {
+        Some(TargetRef::Object(id)) => state
+            .objects
+            .get(&id)
+            .map(ObjectIncarnationRef::from_object),
+        _ => None,
+    })
 }
 
 /// CR 113.7a + CR 611.2a: install a player-scoped prevention shield ("prevent all
@@ -523,27 +545,14 @@ pub fn resolve(
         .prevention_shield(amount)
         .description(prevention_shield_description(state, ability));
 
-    // CR 615.1a + CR 615.3 + CR 614.1a: A one-shot "the next time [target
-    // creature] would deal damage this turn, prevent that damage" shield (Awe
-    // Strike) carries no `lifetime` and is recognized by its EXACT source-filter
-    // shape — the shared
-    // `is_oneshot_target_source_prevent_shape` predicate (the single authority,
-    // also consumed by the parser-side bare-rider gate in assembly.rs).
-    // Dromoka's Command's source-scoped shield
-    // (`Typed(instant|sorcery)` leaf) is a duration-bound continuous
-    // `Prevention { All }` that must keep re-firing, so it does NOT match here.
-    //
-    // NOTE: on the `source_scoped_prevent` path `target` is never a declared
-    // target (CR 115.10a) — the only target slot is hosted by the
-    // `damage_source_filter`'s `And` (CR 115.1). It is an untargeted recipient
-    // SCOPE (CR 120.1): `Any` = no recipient scope (Awe Strike); `Player` /
-    // `Controller` ("to one or more players" / "to you" — Ria Ivor) lower to
-    // `damage_target_filter` via `untargeted_damage_filter` below.
-    let oneshot_source_shape = effect_source_filter
-        .as_ref()
-        .is_some_and(crate::types::ability::is_oneshot_target_source_prevent_shape);
-    // CR 615.8: every other "the next time" prevention says so in `lifetime`.
-    if lifetime.is_one_opportunity() || oneshot_source_shape {
+    // CR 615.8: "the next time" (Awe Strike, Reverse Damage) is spent by one damage event;
+    // "prevent all damage ... this turn" (Horn of Deafening) keeps applying.
+    // A save from an older version can hold Awe Strike or Dazzling Reflection on the stack
+    // without that `lifetime`. Only their "the next time" ever paired a target source with
+    // the `All` recipient scope.
+    let saved_next_time = recipient_scope == EffectScope::All
+        && crate::types::ability::damage_replacement_source_slot_filter(&ability.effect).is_some();
+    if lifetime.is_one_opportunity() || saved_next_time {
         // CR 615.3: the single opportunity is bounded by the "the next time"
         // qualifier — consumed on apply; CR 514.2: expires at cleanup.
         shield.consume_on_apply = true;
@@ -680,7 +689,19 @@ pub fn resolve(
                 .and_then(|chosen| state.objects.get(&chosen.source_id))
                 .map(ObjectIncarnationRef::from_object);
         }
-        let resolved_filter = resolve_source_filter(&src_filter, state, ability);
+        let resolved_filter = match target_bound_source(state, ability, &src_filter) {
+            // CR 609.7a + CR 400.7: the target was checked as this instruction resolved, and
+            // the shield now covers that one object. It goes on applying after a targeted
+            // attacker leaves combat (Inquisitor's Snare), but not to a later object the
+            // same card becomes, other than the permanent a targeted spell becomes.
+            Some(source) => {
+                shield.chosen_damage_source = source;
+                source.map_or(TargetFilter::None, |source| TargetFilter::SpecificObject {
+                    id: source.object_id,
+                })
+            }
+            None => resolve_source_filter(&src_filter, state, ability),
+        };
         shield = shield.damage_source_filter(resolved_filter);
     }
 
@@ -3128,7 +3149,7 @@ mod tests {
         );
     }
 
-    /// CR 609.7a + CR 608.2c: `ParentTargetSlot { 0 }` resolves from the chain
+    /// CR 609.7a + CR 608.2c: a redirection's `ParentTargetSlot { 0 }` resolves from the chain
     /// ROOT, not the leaf's locally-propagated targets. A nested source-target
     /// chain where the leaf holds only the most-recent target must still bind the
     /// shield to the first DECLARED slot (and keep the sibling `Typed` leg for the
@@ -3303,15 +3324,7 @@ mod tests {
         let shield = &state.pending_damage_replacements[0];
         assert_eq!(
             shield.damage_source_filter,
-            Some(TargetFilter::And {
-                filters: vec![
-                    TargetFilter::SpecificObject { id: chosen_spell },
-                    TargetFilter::Typed(TypedFilter::default().with_type(TypeFilter::AnyOf(vec![
-                        TypeFilter::Instant,
-                        TypeFilter::Sorcery,
-                    ]))),
-                ],
-            })
+            Some(TargetFilter::SpecificObject { id: chosen_spell })
         );
 
         // Damage from the chosen spell IS prevented.

@@ -1455,30 +1455,19 @@ fn damage_amount_reads_event_context(effect: &Effect) -> bool {
     reads
 }
 
-/// CR 615.5 + CR 609.7a + CR 609.7b: true when the chain's most recent
-/// `PreventDamage` is spent by one damage event: its `lifetime` is
-/// `OneOpportunity` (CR 615.8 — Reverse Damage, Bone Mask), or its
-/// `damage_source_filter` has the target-source shape of
-/// `crate::types::ability::is_oneshot_target_source_prevent_shape` (Awe Strike).
-/// `prevent_damage::resolve` reads the same two facts. The bare "prevented this
-/// way" rider folds into the shield only for these roots; a turn-long root
-/// (Comeuppance) keeps its bare rider as an independent `SequentialSibling`.
+/// CR 615.5 + CR 615.8: true when the chain's most recent `PreventDamage` is spent by one
+/// damage event ("the next time": Awe Strike, Reverse Damage, Bone Mask), the `lifetime`
+/// that `prevent_damage::resolve` reads. The bare "prevented this way" rider folds into the
+/// shield only for these roots; a turn-long root (Comeuppance) keeps its bare rider as an
+/// independent `SequentialSibling`.
 fn is_one_opportunity_prevent_chain(defs: &[AbilityDefinition]) -> bool {
     defs.iter()
-        .rfind(|d| matches!(&*d.effect, Effect::PreventDamage { .. }))
-        .is_some_and(|d| {
-            matches!(
-                &*d.effect,
-                Effect::PreventDamage {
-                    lifetime,
-                    damage_source_filter,
-                    ..
-                } if lifetime.is_one_opportunity()
-                    || damage_source_filter.as_ref().is_some_and(
-                        crate::types::ability::is_oneshot_target_source_prevent_shape
-                    )
-            )
+        .rev()
+        .find_map(|d| match &*d.effect {
+            Effect::PreventDamage { lifetime, .. } => Some(lifetime.is_one_opportunity()),
+            _ => None,
         })
+        .unwrap_or(false)
 }
 
 /// CR 615.5 + CR 608.2c: true when this clause is a DISTRIBUTIVE rider on a

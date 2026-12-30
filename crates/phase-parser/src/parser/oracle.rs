@@ -7029,10 +7029,11 @@ fn oneshot_damage_replacement_requires_direct_spell_route(effect: &Effect) -> bo
             source_filter: Some(TargetFilter::ChosenDamageSource { .. }),
             ..
         } => true,
-        Effect::PreventDamage {
-            damage_source_filter: Some(filter),
-            ..
-        } => crate::types::ability::is_oneshot_target_source_prevent_shape(filter),
+        // CR 609.7a: a declared damage source ("the next time target creature would deal
+        // damage", Awe Strike) needs its target slot.
+        Effect::PreventDamage { .. } => {
+            crate::types::ability::damage_replacement_source_slot_filter(effect).is_some()
+        }
         _ => false,
     }
 }

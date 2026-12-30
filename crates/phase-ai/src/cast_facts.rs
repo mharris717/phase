@@ -627,6 +627,11 @@ fn effect_requires_targets(effect: &Effect) -> bool {
             target,
             ..
         } => !target.is_context_ref(),
+        // CR 609.7a: "the next time target creature would deal damage" (Awe Strike)
+        // targets the damage's source, whatever its recipient scope.
+        Effect::PreventDamage { .. } => {
+            engine::types::ability::damage_replacement_source_slot_filter(effect).is_some()
+        }
         // CR 701.60a: only single-permanent suspect/unsuspect declares a target.
         // The mass (`All`) scope (e.g. Absolving Lammasu, "all suspected
         // creatures are no longer suspected") is a non-targeting population

@@ -81,11 +81,9 @@ use engine::types::zones::Zone;
 // ---------------------------------------------------------------------------
 
 const XANATHAR: &str = "At the beginning of your upkeep, choose target opponent. Until end of turn, that player can't cast spells, you may look at the top card of their library any time, you may play the top card of their library, and you may spend mana as though it were mana of any color to cast spells this way.";
-/// Kiora's and Dovin's printed "dealt to and dealt by target permanent an
-/// opponent controls" is a declared recipient, which the engine cannot scope to
-/// the one chosen permanent and so fails closed. The anaphoric form ("that
-/// permanent", Maze of Ith's shape) lowers to the same two `PreventDamage` links
-/// under the same leading duration, so it carries this test's duration claim.
+/// Kiora's and Dovin's "dealt to and dealt by <permanent>" with the permanent chosen by an
+/// earlier instruction ("that permanent", Maze of Ith's shape). Their printed form, which
+/// chooses it here, is covered in `damage_dealt_by_target_prevention.rs`.
 const ANAPHORIC_BIDIRECTIONAL_PREVENT: &str = "[-1]: Untap target permanent an opponent controls. Until your next turn, prevent all damage that would be dealt to and dealt by that permanent.";
 const PRISONERS: &str = "Choose one —\n• Break Their Chains — Destroy target artifact.\n• Interrogate Them — Exile the top three cards of target opponent's library. Choose one of them. Until the end of your next turn, you may play that card, and you may spend mana as though it were mana of any color to cast it.";
 const AURELIA: &str = "Flying\nMentor (Whenever this creature attacks, put a +1/+1 counter on target attacking creature with lesser power.)\nAt the beginning of combat on your turn, choose up to one target creature you control. Until end of turn, that creature gets +2/+0, gains trample if it's red, and gains vigilance if it's white.";

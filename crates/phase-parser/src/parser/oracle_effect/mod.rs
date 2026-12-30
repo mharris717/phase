@@ -36014,6 +36014,31 @@ fn announced_target_antecedent(
         )
 }
 
+/// CR 608.2c: "... target creature would deal this turn if it shares a color with that
+/// permanent" (Guard Dogs) compares the prevention's own target with an earlier choice, but
+/// the shared-quality condition reads "it" as the last revealed card. Keep the clause a gap
+/// rather than a prevention under the wrong condition.
+fn refuse_declared_source_prevention_with_revealed_card_condition(clauses: &mut [ClauseIr]) {
+    for clause in clauses {
+        let reads_revealed_card = matches!(
+            clause.condition,
+            Some(AbilityCondition::ObjectsShareQuality {
+                subject: TargetFilter::LastRevealed,
+                ..
+            })
+        );
+        if reads_revealed_card
+            && crate::types::ability::damage_replacement_source_slot_filter(&clause.parsed.effect)
+                .is_some()
+        {
+            clause.parsed.effect = Effect::unimplemented(
+                imperative::PREVENT_RECIPIENT_TARGET_ROLE_GAP,
+                clause.source.fragment().unwrap_or_default(),
+            );
+        }
+    }
+}
+
 /// CR 601.2c + CR 115.10a + CR 608.2d: a bare object choice moves to resolution
 /// only when no later instruction of the ability still needs its announcement.
 /// A later clause that prints "target" but whose effect the anaphora rewrite has
@@ -65165,6 +65190,7 @@ fn parse_effect_chain_ir_body(
     tag_player_declarations(&mut builder, &mut declarations, &mut chain_declared_groups);
     ctx.next_declared_player_group = chain_declared_groups;
 
+    refuse_declared_source_prevention_with_revealed_card_condition(builder.clauses_mut());
     // CR 601.2c: before the anaphor binder reads the clauses' timing, so a
     // withheld choice is bound exactly as it was before the bare-choice producer
     // existed.

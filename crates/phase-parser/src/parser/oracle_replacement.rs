@@ -10768,14 +10768,12 @@ fn parse_oneshot_target_source_prevent_with_subject(
         // through `parse_target`: a `parse_target` call, whose context carries
         // no object antecedent, resolves the
         // demonstrative via `resolve_pronoun_target`'s default branch to
-        // `ParentTarget`, which would drop the CR 609.7b recheck leaf and
-        // break the exact-shape contract of
-        // `is_oneshot_target_source_prevent_shape` (`And{[ParentTargetSlot{0},
+        // `ParentTarget`, not the declared-source shape read by
+        // `damage_replacement_source_slot_filter` (`And{[ParentTargetSlot{0},
         // Typed(creature)]}`). Theoretical gap (noted): "that creature" with a
         // QUALIFIER ("that creature spell", "that creature you control") is
         // not in the current corpus; if it ever appears, this branch must
-        // extend to parse the qualified noun phrase and the shape predicate
-        // must be revisited accordingly.
+        // extend to parse the qualified noun phrase.
         preceded(
             map_opt(
                 cond(!ctx.in_trigger, parse_oneshot_source_anaphor),
@@ -10864,16 +10862,12 @@ fn parse_oneshot_target_source_prevent_with_subject(
                     // CR 609.7a: the chosen target creature is captured as the
                     // damage SOURCE via the first target slot.
                     TargetFilter::ParentTargetSlot { index: 0 },
-                    // CR 609.7b: the typed leaf rechecks the source's properties at
-                    // damage time ("a creature").
+                    // CR 115.1: the typed leaf is what the target must be.
                     target_filter,
                 ],
             }),
             prevention_duration: duration,
-            // CR 615.8: this shape's single use is read from its source filter
-            // (`is_oneshot_target_source_prevent_shape`), which also covers
-            // abilities saved before `lifetime` existed.
-            lifetime: RedirectionLifetime::Continuous,
+            lifetime: RedirectionLifetime::OneOpportunity,
         },
         Some(subject_kind),
     ))

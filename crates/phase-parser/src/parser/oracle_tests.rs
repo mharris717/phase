@@ -36871,14 +36871,7 @@ fn gideon_of_the_trials_emblem_full_parse() {
         "three loyalty abilities, got {:#?}",
         r.abilities
     );
-    assert!(matches!(
-        r.abilities[0].effect.as_ref(),
-        Effect::Unimplemented { name, .. }
-            if name == "prevent_damage_recipient_target_role"
-    ));
-    // The unsupported source-prevention clause must not demote either of the
-    // other loyalty abilities.
-    for def in r.abilities.iter().skip(1) {
+    for def in &r.abilities {
         assert!(
             !has_unimplemented(def),
             "no residual Unimplemented node, got {:#?}",

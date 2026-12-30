@@ -21,8 +21,7 @@
 //!      slot beside the one declared target (the damage source).
 //!
 //! CR 603.3d: the trigger's target is chosen as it is put on the stack.
-//! CR 609.7a + CR 609.7b: the chosen creature is the captured damage source,
-//! rechecked live at damage time. CR 615.8: only that source's next damage
+//! CR 609.7a: the chosen creature is the captured damage source. CR 615.8: only that source's next damage
 //! instance is prevented. CR 615.5: "prevented this way" reads the prevented
 //! amount. CR 511.2: "this combat" effects end at end of combat. CR 510.2:
 //! combat damage is dealt simultaneously. CR 120.1: the player recipient
@@ -37,8 +36,8 @@ use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
     AbilityDefinition, CombatDamageScope, DamageTargetFilter, DamageTargetPlayerScope, Duration,
-    Effect, EffectScope, PreventionAmount, PreventionScope, ShieldKind, TargetFilter, TargetRef,
-    TypedFilter,
+    Effect, EffectScope, PreventionAmount, PreventionScope, RedirectionLifetime, ShieldKind,
+    TargetFilter, TargetRef, TypedFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
@@ -250,12 +249,7 @@ fn mites(runner: &GameRunner, player: engine::types::player::PlayerId) -> Vec<Ob
 }
 
 fn source_scoped(id: ObjectId) -> Option<TargetFilter> {
-    Some(TargetFilter::And {
-        filters: vec![
-            TargetFilter::SpecificObject { id },
-            TargetFilter::Typed(TypedFilter::creature()),
-        ],
-    })
+    Some(TargetFilter::SpecificObject { id })
 }
 
 /// T1 — CR 603.3d + CR 115.10a + CR 609.7a + CR 615.5 + CR 615.8: the trigger
@@ -621,6 +615,17 @@ fn ria_prevention_clause_is_an_honest_gap() {
 /// unsupported Oracle clause or its prevented-damage token rider.
 #[test]
 fn source_scoped_player_prevention_cast_captures_only_the_creature_source() {
+    // CR 615.8: `Continuous` is how versions before the `lifetime` was written saved a
+    // "the next time" prevention with a target source.
+    for lifetime in [
+        RedirectionLifetime::OneOpportunity,
+        RedirectionLifetime::Continuous,
+    ] {
+        assert_source_scoped_player_prevention(lifetime);
+    }
+}
+
+fn assert_source_scoped_player_prevention(lifetime: RedirectionLifetime) {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     let chosen = scenario
@@ -644,7 +649,7 @@ fn source_scoped_player_prevention_cast_captures_only_the_creature_source() {
                 ],
             }),
             prevention_duration: Some(Duration::UntilEndOfCombat),
-            lifetime: engine::types::ability::RedirectionLifetime::Continuous,
+            lifetime,
         })
         .id();
     let mut runner = scenario.build();

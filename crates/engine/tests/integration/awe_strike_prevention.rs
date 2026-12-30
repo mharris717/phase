@@ -377,7 +377,7 @@ fn awe_strike_prevents_chosen_sources_damage_to_creature_recipient() {
 
 /// CR 115.1 + CR 601.2c + CR 609.7a: the cast surfaces exactly one target
 /// slot (the chosen creature) and the installed shield's resolved source
-/// filter is `And { [SpecificObject(b1), Typed(creature)] }` — a source-scoped
+/// filter is `SpecificObject(b1)` — a source-scoped
 /// shield, not a blanket prevent-all, and not hosted on the creature.
 #[test]
 fn awe_strike_cast_surfaces_single_creature_slot_and_source_scoped_shield() {
@@ -405,14 +405,8 @@ fn awe_strike_cast_surfaces_single_creature_slot_and_source_scoped_shield() {
     );
     assert_eq!(
         shield.damage_source_filter,
-        Some(TargetFilter::And {
-            filters: vec![
-                TargetFilter::SpecificObject { id: b1 },
-                TargetFilter::Typed(engine::types::ability::TypedFilter::creature()),
-            ],
-        }),
-        "the shield must bind to the chosen creature (CR 609.7a) with the typed \
-         CR 609.7b recheck leaf — not a blanket prevent-all"
+        Some(TargetFilter::SpecificObject { id: b1 }),
+        "the shield must bind to the chosen creature (CR 609.7a), not a blanket prevent-all"
     );
     // Not hosted on either creature as a recipient.
     assert!(
@@ -531,7 +525,12 @@ fn dazzling_reflection_target_power_gain_and_that_creature_prevent() {
     runner
         .act(GameAction::PassPriority)
         .expect("give P1 priority");
-    for source in [unchosen, chosen] {
+    // CR 615.8: "the next time" covers the chosen creature's first damage only.
+    for (source, prevented, life) in [
+        (unchosen, false, after_gain - 1),
+        (chosen, true, after_gain - 1),
+        (chosen, false, after_gain - 2),
+    ] {
         runner
             .act(GameAction::ActivateAbility {
                 source_id: source,
@@ -570,38 +569,20 @@ fn dazzling_reflection_target_power_gain_and_that_creature_prevent() {
                 }
             )
         });
-        assert_eq!(damage_done, source == unchosen, "damage from {source:?}");
-        assert_eq!(
-            damage_prevented,
-            source == chosen,
-            "prevention for {source:?}"
-        );
+        assert_eq!(damage_done, !prevented, "damage from {source:?}");
+        assert_eq!(damage_prevented, prevented, "prevention for {source:?}");
         assert!(runner.state().stack.is_empty());
         assert!(matches!(
             runner.state().waiting_for,
             WaitingFor::Priority { player: P0, .. }
         ));
-        assert_eq!(runner.life(P0), after_gain - 1, "damage from {source:?}");
+        assert_eq!(runner.life(P0), life, "damage from {source:?}");
     }
 }
 
-/// CR 609.7 + CR 615.3: a Dromoka's Command source-scoped prevention shield
-/// (Typed(instant|sorcery) leaf) must NOT become one-shot — its
-/// `Prevention { All }` shield stays continuous.
-///
-/// Positioning note (discriminator-precision guard, one-sided): this test is
-/// the NEGATIVE side of the exact-shape discriminator
-/// (`is_oneshot_target_source_prevent_shape`) — it proves the shape predicate
-/// REJECTS a `Typed(instant|sorcery)` leaf, so a too-wide discriminator
-/// (any `ParentTargetSlot` + any creature-containing `Typed`) fails here.
-/// It does NOT by itself prove the positive side: if the whole one-shot
-/// machinery were reverted, this test still passes (a missing discriminator
-/// trivially leaves `Prevention { All }`). The positive side is pinned by
-/// `awe_strike_cast_surfaces_single_creature_slot_and_source_scoped_shield`
-/// and `awe_strike_prevents_first_source_damage_once_then_lets_second_through`
-/// (both fail on revert — verified). A positive in-test assertion that the
-/// shared predicate accepts the Awe Strike shape is added below to keep the
-/// two sides of the same predicate in one place.
+/// CR 609.7 + CR 615.3: Dromoka's Command's "prevent all damage target instant or sorcery
+/// spell would deal this turn" shares Awe Strike's target source but not its "the next
+/// time", so its `Prevention { All }` shield stays continuous.
 #[test]
 fn dromokas_command_source_scoped_shield_is_not_consumed() {
     const DROMOKAS: &str = "Choose two —\n\
@@ -652,15 +633,7 @@ fn dromokas_command_source_scoped_shield_is_not_consumed() {
         .state()
         .pending_damage_replacements
         .iter()
-        .find(|r| {
-            matches!(
-                &r.damage_source_filter,
-                Some(TargetFilter::And { filters })
-                    if filters
-                        .iter()
-                        .any(|f| matches!(f, TargetFilter::SpecificObject { .. }))
-            )
-        })
+        .find(|r| r.damage_source_filter == Some(TargetFilter::SpecificObject { id: instant }))
         .expect("the source-scoped shield must exist");
     assert_eq!(
         shield.shield_kind,
@@ -672,38 +645,6 @@ fn dromokas_command_source_scoped_shield_is_not_consumed() {
     assert!(
         !shield.consume_on_apply,
         "Dromoka's Command shield must not be consume-on-apply"
-    );
-    // Positive side of the same predicate, in the same test: the shared
-    // exact-shape discriminator ACCEPTS the Awe Strike source-filter shape
-    // (And{[ParentTargetSlot{0}, Typed(creature)]}) — proving the negative
-    // assertions above exercise a live predicate that does discriminate.
-    assert!(
-        engine::types::ability::is_oneshot_target_source_prevent_shape(&TargetFilter::And {
-            filters: vec![
-                TargetFilter::ParentTargetSlot { index: 0 },
-                TargetFilter::Typed(engine::types::ability::TypedFilter::creature()),
-            ],
-        }),
-        "the shared shape predicate must accept the Awe Strike one-shot shape"
-    );
-    // And the predicate must REJECT the Dromoka leaf (a creature-containing
-    // `Typed` is not enough — the type list must be exactly [Creature]).
-    assert!(
-        !engine::types::ability::is_oneshot_target_source_prevent_shape(&TargetFilter::And {
-            filters: vec![
-                TargetFilter::ParentTargetSlot { index: 0 },
-                TargetFilter::Typed(
-                    engine::types::ability::TypedFilter::new(
-                        engine::types::ability::TypeFilter::AnyOf(vec![
-                            engine::types::ability::TypeFilter::Instant,
-                            engine::types::ability::TypeFilter::Sorcery,
-                        ])
-                    )
-                    .with_type(engine::types::ability::TypeFilter::Creature),
-                ),
-            ],
-        }),
-        "the shared shape predicate must reject a Typed leaf that is not exactly [Creature]"
     );
 }
 

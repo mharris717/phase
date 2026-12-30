@@ -250,6 +250,8 @@ face = [
   { key = "cemetery desecrator", class = "wrong_count", clauses = ["Remove X counters from target permanent, where X is the mana value of the exiled card.", "Target creature an opponent controls gets -X/-X until end of turn, where X is the mana value of the exiled card."] },
   { key = "cemetery illuminator", class = "condition_wrong", clauses = ["Once each turn, you may cast a spell from the top of your library if it shares a card type with a card exiled with this creature."] },
   { key = "cephalid facetaker", class = "missing_effect", clauses = ["At the beginning of combat on your turn, you may have this creature become a copy of another target creature until end of turn, except it's 1/4 and has \"This creature can't be blocked.\""] },
+  # Observed in play: the copy is never created while the targeted creature is still on the battlefield, and the land is not sacrificed.
+  { key = "chain of silence", class = "wrong_object", clauses = ["That creature's controller may sacrifice a land of their choice.", "If the player does, they may copy this spell and may choose a new target for that copy."] },
   { key = "champion of stray souls", class = "wrong_count", clauses = ["{3}{B}{B}, {T}, Sacrifice X other creatures: Return X target creature cards from your graveyard to the battlefield.", "{5}{B}{B}: Put this card from your graveyard on top of your library."] },
   { key = "chance for glory", class = "missing_effect", clauses = ["Creatures you control gain indestructible.", "Take an extra turn after this one.", "At the beginning of that turn's end step, you lose the game."] },
   { key = "chandra, dressed to kill", class = "dropped_qualifier", clauses = ["You may cast red spells from among them this turn."] },
@@ -538,6 +540,8 @@ face = [
   { key = "fall of the first civilization", class = "wrong_count", clauses = ["III — Each player chooses three nonland permanents they control. Destroy all other nonland permanents."] },
   { key = "fall of the impostor", class = "target_wrong", clauses = ["III — Exile a creature with the greatest power among creatures target opponent controls."] },
   { key = "fall of the thran", class = "wrong_count", clauses = ["II, III — Each player returns two land cards from their graveyard to the battlefield."] },
+  # Observed in play: the second target is required even when the spell was not kicked.
+  { key = "falling timber", class = "target_wrong", clauses = ["If this spell was kicked, prevent all combat damage another target creature would deal this turn."] },
   { key = "farsight ritual", class = "missing_effect", clauses = ["Look at the top four cards of your library. If this spell was bargained, look at the top eight cards of your library instead. Put two of them into your hand and the rest on the bottom of your library in a random order."] },
   { key = "fatal grudge", class = "missing_effect", clauses = ["Each opponent chooses a permanent they control that shares a card type with the sacrificed permanent and sacrifices it."] },
   { key = "fated clash", class = "missing_effect", clauses = ["Target creature you control and target creature an opponent controls each gain indestructible until end of turn."] },

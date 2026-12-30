@@ -16,7 +16,7 @@
 //! damage instant at itself, holds it on the stack, then casts Dromoka's
 //! Command in response — choosing mode 1 (target the instant) and mode 3 (put a
 //! +1/+1 counter on P0's creature). It asserts:
-//!   * the shield's `damage_source_filter` is `And[SpecificObject, Typed]`
+//!   * the shield's `damage_source_filter` is `SpecificObject`
 //!     (source-scoped, not blanket);
 //!   * the +1/+1 counter lands EXACTLY ONCE on the chosen creature (no loop);
 //!   * the prevented spell deals no damage to P0.
@@ -249,7 +249,7 @@ fn dromokas_command_mode_one_source_scoped_prevent_puts_counter_once_no_loop() {
         outcome.state().objects[&my_creature].counters(Reader::Outside)
     );
 
-    // The shield must be source-scoped: `And[SpecificObject, Typed]`, NOT a
+    // The shield must be source-scoped: `SpecificObject`, NOT a
     // blanket prevent-all.
     let source_scoped = outcome
         .state()
@@ -262,16 +262,10 @@ fn dromokas_command_mode_one_source_scoped_prevent_puts_counter_once_no_loop() {
                 .iter(),
         )
         .filter_map(|r| r.damage_source_filter.as_ref())
-        .any(|f| {
-            matches!(
-                f,
-                TargetFilter::And { filters }
-                    if filters.iter().any(|x| matches!(x, TargetFilter::SpecificObject { .. }))
-            )
-        });
+        .any(|f| *f == TargetFilter::SpecificObject { id: bolt });
     assert!(
         source_scoped,
-        "the prevention shield must carry an And[SpecificObject, Typed] source filter; \
+        "the prevention shield must name the chosen spell as its source; \
          pending: {:?}",
         outcome.state().pending_damage_replacements
     );

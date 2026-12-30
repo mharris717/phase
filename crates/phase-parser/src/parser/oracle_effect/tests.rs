@@ -108485,82 +108485,65 @@ fn prevent_dealt_by_target_attacking_or_blocking_creature_keeps_properties() {
     ));
 }
 
-/// CR 615.3 vs CR 609.7: a bare "target creature" source lowers to the exact
-/// shape the resolver treats as a one-shot ("the next time", Awe Strike), which
-/// would stop preventing after one damage event. The continuous wording must
-/// fail closed instead of lowering to that shape or to a recipient shape.
+/// CR 609.7a + CR 615.8: both voices name the target as the damage's source, for the whole
+/// window; only "the next time" (Awe Strike) is spent by one damage event.
 #[test]
-fn prevent_dealt_by_bare_target_creature_fails_closed() {
-    let def = parse_effect_chain(
-        "Prevent all combat damage that would be dealt by target creature this turn.",
-        AbilityKind::Spell,
-    );
-    assert!(
-        matches!(&*def.effect, Effect::Unimplemented { name, .. } if name == "prevent_damage_dealt_by_target"),
-        "expected fail-closed Unimplemented, got {:#?}",
-        def.effect
-    );
-}
-
-/// CR 615 + CR 609.7: through the full spell-line router, the fail-closed
-/// "dealt by target creature" line stays a spell gap. It must not fall through
-/// to the replacement priority, which reads it as a blanket prevention of all
-/// combat damage (a Fog) with no source. Paired positive: a qualified source
-/// ("attacking creature") still lowers to the source-scoped spell shape.
-#[test]
-fn prevent_dealt_by_target_spell_line_never_becomes_a_blanket_replacement() {
-    let parse = |text: &str| {
-        parse_oracle_text(text, "Prevention Probe", &[], &["Instant".to_string()], &[])
-    };
-
-    let closed =
-        parse("Prevent all combat damage that would be dealt this turn by target creature.");
-    assert!(
-        closed.replacements.is_empty(),
-        "no blanket replacement: {:#?}",
-        closed.replacements
-    );
-    assert_eq!(
-        closed.abilities.len(),
-        1,
-        "the line stays one spell ability"
-    );
-    assert!(
-        matches!(&*closed.abilities[0].effect, Effect::Unimplemented { name, .. } if name == "prevent_damage_dealt_by_target"),
-        "{:#?}",
-        closed.abilities[0].effect
-    );
-
-    let lowered = parse(
-        "Prevent all combat damage that would be dealt by target attacking creature this turn.",
-    );
-    assert!(
-        lowered.replacements.is_empty(),
-        "{:#?}",
-        lowered.replacements
-    );
-    assert!(
-        matches!(
-            &*lowered.abilities[0].effect,
-            Effect::PreventDamage {
-                damage_source_filter: Some(_),
-                ..
-            }
+fn declared_damage_source_lowers_from_both_voices_with_its_own_lifetime() {
+    use crate::types::ability::{damage_replacement_source_slot_filter, RedirectionLifetime};
+    let creature = TargetFilter::Typed(TypedFilter::creature());
+    for (text, name, lifetime) in [
+        (
+            "Prevent all combat damage that would be dealt by target creature this turn.",
+            "Fend Off",
+            RedirectionLifetime::Continuous,
         ),
-        "{:#?}",
-        lowered.abilities[0].effect
-    );
+        (
+            "Prevent all combat damage target creature would deal this turn.",
+            "Azorius Ploy",
+            RedirectionLifetime::Continuous,
+        ),
+        (
+            "The next time target creature would deal damage this turn, prevent that damage.",
+            "Awe Strike",
+            RedirectionLifetime::OneOpportunity,
+        ),
+    ] {
+        let parsed = parse_oracle_text(text, name, &[], &["Instant".to_string()], &[]);
+        assert!(parsed.replacements.is_empty(), "{name}");
+        let [ability] = parsed.abilities.as_slice() else {
+            panic!("{name}: {:#?}", parsed.abilities);
+        };
+        assert_eq!(
+            damage_replacement_source_slot_filter(&ability.effect),
+            Some(&creature),
+            "{name}: {ability:#?}"
+        );
+        assert!(
+            matches!(&*ability.effect, Effect::PreventDamage { lifetime: l, .. } if *l == lifetime),
+            "{name}: {ability:#?}"
+        );
+    }
 }
 
-/// CR 615 + CR 609.7: a bidirectional prevent with a declared "target <X>"
-/// recipient stays a spell gap through the full spell-line router; it must not
-/// fall through to the replacement priority as a blanket prevention.
+/// CR 609.7: text this shield cannot carry keeps the clause a gap on the spell line; it never
+/// falls through to the replacement priority, which would read a blanket prevention (a Fog).
+/// Synthetic word orders. Printed cards that name both a target source and a recipient are
+/// Stonewise Fortifier ("dealt to this creature by target creature") and Ria Ivor.
 #[test]
-fn bidirectional_prevent_declared_target_spell_line_never_becomes_a_blanket_replacement() {
-    for text in [
-        "Prevent all damage that would be dealt to and dealt by target creature this turn.",
-        "Prevent all combat damage that would be dealt to and dealt by target creature this turn.",
-        "Target creature gets +1/+1 until end of turn. Prevent all damage that would be dealt to and dealt by target creature this turn.",
+fn declared_damage_source_with_unread_tail_never_becomes_a_blanket_replacement() {
+    for (text, gap) in [
+        (
+            "Prevent all combat damage that would be dealt by target creature to you this turn.",
+            "prevent_damage_dealt_by_target",
+        ),
+        (
+            "Prevent all combat damage target creature would deal to you this turn.",
+            "prevent_damage_recipient_target_role",
+        ),
+        (
+            "Prevent all combat damage that would be dealt to and dealt by target creature this turn by Dragons.",
+            "bidirectional_prevent_declared_target",
+        ),
     ] {
         let parsed = parse_oracle_text(
             text,
@@ -108571,18 +108554,13 @@ fn bidirectional_prevent_declared_target_spell_line_never_becomes_a_blanket_repl
         );
         assert!(
             parsed.replacements.is_empty(),
-            "{text}: no blanket replacement: {:#?}",
+            "{text}: {:#?}",
             parsed.replacements
-        );
-        assert_eq!(
-            parsed.abilities.len(),
-            1,
-            "{text}: the line stays one spell ability"
         );
         assert!(
             chain_any(&parsed.abilities[0], &|d| matches!(
                 &*d.effect,
-                Effect::Unimplemented { name, .. } if name == "bidirectional_prevent_declared_target"
+                Effect::Unimplemented { name, .. } if name == gap
             )),
             "{text}: {:#?}",
             parsed.abilities[0]
@@ -108590,110 +108568,40 @@ fn bidirectional_prevent_declared_target_spell_line_never_becomes_a_blanket_repl
     }
 }
 
-/// CR 615 + CR 609.7: the fail-closed "dealt by target creature" gap is found
-/// wherever it sits in a spell line's chain, not only at the root. Read from the
-/// chain root alone, a gap in a later clause let the line fall through to the
-/// replacement priority, which reads it as a blanket prevention (a Fog).
-/// Paired positive: the same second clause with a qualified source lowers, and
-/// the chain has no gap.
-#[test]
-fn prevent_dealt_by_target_gap_in_later_clause_never_becomes_a_blanket_replacement() {
-    let parse = |text: &str| {
-        parse_oracle_text(text, "Prevention Probe", &[], &["Instant".to_string()], &[])
-    };
-
-    let closed = parse(
-        "Target creature gets +1/+1 until end of turn. Prevent all combat damage that would be dealt by target creature this turn.",
-    );
-    assert!(
-        closed.replacements.is_empty(),
-        "no blanket replacement: {:#?}",
-        closed.replacements
-    );
-    assert_eq!(
-        closed.abilities.len(),
-        1,
-        "the line stays one spell ability"
-    );
-    assert!(
-        chain_any(&closed.abilities[0], &|d| matches!(
-            &*d.effect,
-            Effect::Unimplemented { name, .. } if name == "prevent_damage_dealt_by_target"
-        )),
-        "the gap stays in the chain: {:#?}",
-        closed.abilities[0]
-    );
-
-    let lowered = parse(
-        "Target creature gets +1/+1 until end of turn. Prevent all combat damage that would be dealt by target attacking creature this turn.",
-    );
-    assert!(
-        lowered.replacements.is_empty(),
-        "{:#?}",
-        lowered.replacements
-    );
-    assert!(
-        chain_any(&lowered.abilities[0], &|d| matches!(
-            &*d.effect,
-            Effect::PreventDamage {
-                damage_source_filter: Some(_),
-                ..
-            }
-        )),
-        "{:#?}",
-        lowered.abilities[0]
-    );
-    assert!(
-        !chain_has_unimplemented(&lowered.abilities[0]),
-        "{:#?}",
-        lowered.abilities[0]
-    );
-}
-
-/// CR 601.2c + CR 608.2c + CR 615: the "by" half of "dealt to and dealt by
-/// <object>" shields the SAME object the "to" half does. An anaphoric recipient
-/// (Maze of Ith's "that creature") binds the "by" half to the chosen object via
-/// `ParentTarget`. A declared "target <X>" recipient cannot be scoped: it lowers
-/// to the same `Typed` filter as a mass recipient, so the hosted "to" shield
-/// would cover every matching object. That form fails closed (Cephalid
-/// Illusionist, Soratami Cloud Chariot, Kiora, Dovin).
+/// CR 601.2c + CR 608.2c + CR 615: the "by" half of "dealt to and dealt by <object>" shields
+/// the SAME object the "to" half does, whether that object is an earlier target (Maze of Ith)
+/// or this clause's own (Soratami Cloud Chariot, Dovin, Hand of Control).
 #[test]
 fn bidirectional_prevent_binds_the_by_half_to_the_chosen_object() {
-    let by_source_filters = |def: &AbilityDefinition| {
-        std::iter::successors(Some(def), |node| node.sub_ability.as_deref())
-            .filter_map(|node| match &*node.effect {
-                Effect::PreventDamage {
-                    damage_source_filter: Some(filter),
-                    ..
-                } => Some(filter.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let text = "Untap target attacking creature. Prevent all combat damage that would be dealt to and dealt by that creature this turn.";
-    let def = parse_effect_chain(text, AbilityKind::Spell);
-    assert!(
-        !chain_has_unimplemented(&def),
-        "{text}: reach guard, the form must lower: {def:#?}"
-    );
-    assert_eq!(
-        by_source_filters(&def),
-        vec![TargetFilter::ParentTarget],
-        "{text}: the by half binds the chosen object"
-    );
-
-    for text in [
-        "Prevent all combat damage that would be dealt to and dealt by target creature you control this turn.",
-        "Prevent all damage that would be dealt to and dealt by target permanent an opponent controls this turn.",
+    for (text, declared) in [
+        ("Untap target attacking creature. Prevent all combat damage that would be dealt to and dealt by that creature this turn.", None),
+        (
+            "Prevent all combat damage that would be dealt to and dealt by target creature you control this turn.",
+            Some(TypedFilter::creature().controller(ControllerRef::You)),
+        ),
+        (
+            "Until your next turn, prevent all damage that would be dealt to and dealt by target permanent an opponent controls.",
+            Some(TypedFilter::permanent().controller(ControllerRef::Opponent)),
+        ),
     ] {
         let def = parse_effect_chain(text, AbilityKind::Spell);
-        assert!(
-            chain_any(&def, &|d| matches!(
-                &*d.effect,
-                Effect::Unimplemented { name, .. } if name == "bidirectional_prevent_declared_target"
-            )),
-            "{text}: the declared form must fail closed, got {def:#?}"
+        let halves: Vec<_> = std::iter::successors(Some(&def), |node| node.sub_ability.as_deref())
+            .filter_map(|node| match &*node.effect {
+                Effect::PreventDamage {
+                    target,
+                    damage_source_filter,
+                    ..
+                } => Some((target.clone(), damage_source_filter.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            halves,
+            [
+                (declared.map_or(TargetFilter::ParentTarget, TargetFilter::Typed), None),
+                (TargetFilter::Any, Some(TargetFilter::ParentTarget)),
+            ],
+            "{text}"
         );
     }
 }
@@ -111983,16 +111891,14 @@ fn vex_counter_target_spell_that_spells_controller_may_draw_card() {
     );
 }
 
-/// SHAPE: only "dealt [this turn] to target" declares a prevention recipient
-/// (CR 115.1a + CR 615.2); other target roles must fail closed.
+/// SHAPE: a target whose role in the prevention is not read must fail closed
+/// (CR 115.1a + CR 615.2).
 #[test]
 fn prevent_unsupported_target_placements_fail_closed() {
     for text in [
-        "Prevent all combat damage target creature would deal this turn.",
         "Prevent all damage that would be dealt to this creature by target creature this turn.",
         "Prevent all combat damage that would be dealt by creatures other than target creature this turn.",
         "Prevent the next 1 damage that would be dealt to target creature and each other creature that shares a color with it this turn.",
-        "Prevent all damage target permanent would deal this turn.",
     ] {
         let ability = parse_effect_chain(text, AbilityKind::Spell);
         assert!(matches!(*ability.effect, Effect::Unimplemented { .. }), "{text}: {:?}", ability.effect);

@@ -10074,11 +10074,9 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         // CR 615.3: the Awe Strike class — "the next time [target creature]
         // would deal damage this turn, prevent that damage" — is the one-shot
         // counterpart of the same shield axis. The spell-side sentence lowers
-        // to `Effect::PreventDamage` carrying the exact one-shot
-        // `And{[ParentTargetSlot{0}, Typed(creature)]}` source filter (the
-        // `is_oneshot_target_source_prevent_shape` discriminator — the single
-        // authority that classifies the shield as `PreventionOneShot` at
-        // resolution). The exact-shape assertions for both classes in this
+        // to `Effect::PreventDamage` whose source is the declared
+        // target and whose `lifetime` is `OneOpportunity` (read as
+        // `PreventionOneShot` at resolution). The assertions for both classes in this
         // test prove the parser discriminates continuous ("as long as") from
         // one-shot ("the next time") prevention and cannot swap one for the
         // other without failing here.
@@ -10091,12 +10089,13 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
             one_shot.abilities.iter().any(|a| matches!(
                 &*a.effect,
                 Effect::PreventDamage {
-                    damage_source_filter: Some(filter),
+                    lifetime: crate::types::ability::RedirectionLifetime::OneOpportunity,
                     ..
-                } if crate::types::ability::is_oneshot_target_source_prevent_shape(filter)
+                } if crate::types::ability::damage_replacement_source_slot_filter(&a.effect)
+                    .is_some()
             )),
-            "the 'the next time' target-source prevention must lower to the one-shot \
-             source-filter shape, got {:#?}",
+            "the 'the next time' target-source prevention must lower to a one-shot \
+             source-scoped effect, got {:#?}",
             one_shot.abilities
         );
         assert!(

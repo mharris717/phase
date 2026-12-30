@@ -819,16 +819,6 @@ fn stonewise_fortifier_installs_no_wrong_recipient_shield() {
     );
 }
 
-#[test]
-fn resistance_fighter_installs_no_wrong_recipient_shield() {
-    assert_unsupported_source_installs_no_recipient_shield(
-        "Resistance Fighter",
-        "Sacrifice this creature: Prevent all combat damage target creature would deal this turn.",
-        1,
-        1,
-    );
-}
-
 /// Synthetic hostile fixture: Djeru's Resolve's targeting instruction followed
 /// by Blinding Fog's mass recipient. A floating shield must survive the
 /// inherited target leaving the battlefield (CR 611.2c + CR 400.7).

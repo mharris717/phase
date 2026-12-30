@@ -2969,39 +2969,6 @@ impl ShieldKind {
     }
 }
 
-/// CR 615.1a + CR 609.7a + CR 609.7b: EXACT source-filter shape of the
-/// one-shot target-source prevention ("the next time target creature would
-/// deal damage this turn, prevent that damage" — Awe Strike): an `And` of
-/// exactly two legs — a `ParentTargetSlot { 0 }` capture (the chosen target
-/// creature, CR 609.7a) and a `Typed` leaf whose type list is exactly
-/// `[Creature]` with no zone/color properties (the CR 609.7b recheck).
-///
-/// Single authority shared by the parser-side bare-rider gate
-/// (`oracle_effect::assembly::is_one_opportunity_prevent_chain`) and the
-/// resolver-side one-shot discriminator (`prevent_damage::resolve`), so the
-/// two cannot drift. Deliberately strict: a `Typed` leaf carrying extra
-/// constraints (e.g. "target creature spell" — `InZone(Stack)` + Creature, or
-/// a controller clause) does NOT match, so a source-scoped prevent with a
-/// qualified creature leaf keeps its continuous `Prevention { All }` semantics
-/// instead of silently becoming one-shot. That case is live: "prevent all
-/// combat damage that would be dealt by target attacking creature this turn"
-/// (Warning) lowers to `And[ParentTargetSlot { 0 }, Typed{Creature, Attacking}]`.
-pub fn is_oneshot_target_source_prevent_shape(source_filter: &TargetFilter) -> bool {
-    match source_filter {
-        TargetFilter::And { filters } if filters.len() == 2 => {
-            matches!(&filters[0], TargetFilter::ParentTargetSlot { index: 0 })
-                && matches!(
-                    &filters[1],
-                    TargetFilter::Typed(tf)
-                        if tf.type_filters.as_slice() == [TypeFilter::Creature]
-                            && tf.properties.is_empty()
-                            && tf.controller.is_none()
-                )
-        }
-        _ => false,
-    }
-}
-
 /// CR 601.2 vs CR 305.1: Distinguishes "cast" (spells only) from "play" (spells + lands).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CardPlayMode {
@@ -49884,7 +49851,7 @@ pub struct ReplacementDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage_source_filter: Option<TargetFilter>,
     /// CR 609.7a + CR 400.7: the source chosen as a finite redirect or a "the
-    /// next time" prevention resolves.
+    /// next time" prevention resolves, or the target a prevention names as its source.
     /// A permanent spell also covers the permanent it becomes on resolution.
     /// Older shields have no recorded incarnation to recover.
     #[serde(default, skip_serializing_if = "Option::is_none")]

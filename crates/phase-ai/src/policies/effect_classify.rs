@@ -6,11 +6,11 @@ use engine::game::restrictions::{
     ability_confined_to_sorcery_timing, spell_confined_to_sorcery_timing,
 };
 use engine::types::ability::{
-    AbilityCost, AbilityDefinition, AbilityKind, ChoiceAssignmentSide, ContinuousModification,
-    ControllerRef, Duration, Effect, EffectScope, PerpetualGrantModification,
-    PerpetualModification, PlayerFilter, PtValue, QuantityExpr, ResolvedAbility, StaticDefinition,
-    SubAbilityLink, TapStateChange, TargetChoiceTiming, TargetFilter, TargetRef, TriggerDefinition,
-    TypeFilter,
+    damage_replacement_source_slot_filter, AbilityCost, AbilityDefinition, AbilityKind,
+    ChoiceAssignmentSide, ContinuousModification, ControllerRef, Duration, Effect, EffectScope,
+    PerpetualGrantModification, PerpetualModification, PlayerFilter, PtValue, QuantityExpr,
+    ResolvedAbility, StaticDefinition, SubAbilityLink, TapStateChange, TargetChoiceTiming,
+    TargetFilter, TargetRef, TriggerDefinition, TypeFilter,
 };
 use engine::types::actions::GameAction;
 use engine::types::counter::CounterType;
@@ -316,6 +316,30 @@ fn population_side(filter: &TargetFilter, actor: BoonTargetSide) -> Option<BoonT
     }
 }
 
+/// CR 609.7a: a prevention helps the object it protects and hampers the one whose damage it
+/// stops, so the polarity follows the target's role.
+fn prevention_polarity(
+    recipient: &TargetFilter,
+    source: Option<&TargetFilter>,
+    declared_source: Option<&TargetFilter>,
+) -> EffectPolarity {
+    let limited_to = |filter: &TargetFilter, controller: ControllerRef| matches!(filter, TargetFilter::Typed(typed) if typed.controller == Some(controller));
+    match declared_source {
+        // Kry Shield quiets its controller's own creature to make it tougher.
+        Some(declared) if limited_to(declared, ControllerRef::You) => EffectPolarity::Contextual,
+        // Horn of Deafening.
+        Some(_) => EffectPolarity::Harmful,
+        // The "dealt by" half of a two-way prevention (Maze of Ith), and the "dealt to" half
+        // of one that can only choose an opponent's permanent (Kiora, the Crashing Wave).
+        None if matches!(source, Some(TargetFilter::ParentTarget))
+            || limited_to(recipient, ControllerRef::Opponent) =>
+        {
+            EffectPolarity::Harmful
+        }
+        None => EffectPolarity::Beneficial,
+    }
+}
+
 pub(crate) fn effect_polarity(effect: &Effect) -> EffectPolarity {
     match effect {
         // CR 115.1c: a draw replacement's target slot is its substitute head's
@@ -395,9 +419,17 @@ pub(crate) fn effect_polarity(effect: &Effect) -> EffectPolarity {
         Effect::SkipNextTurn { .. }
         | Effect::SkipNextStep { .. }
         | Effect::ArrangeLibraryTop { .. } => EffectPolarity::Contextual,
+        Effect::PreventDamage {
+            target,
+            damage_source_filter,
+            ..
+        } => prevention_polarity(
+            target,
+            damage_source_filter.as_ref(),
+            damage_replacement_source_slot_filter(effect),
+        ),
         Effect::Regenerate { .. }
         | Effect::RemoveAllDamage { .. }
-        | Effect::PreventDamage { .. }
         | Effect::Animate { .. }
         | Effect::DoublePT { .. } => EffectPolarity::Beneficial,
         // CR 701.26b: untapping a single permanent is beneficial. The mass
@@ -767,6 +799,12 @@ pub(crate) fn extract_target_filter(effect: &Effect) -> Option<&TargetFilter> {
             target,
             ..
         } => Some(target),
+        // CR 609.7a: a prevention's declared damage source is its selectable target.
+        Effect::PreventDamage { .. }
+            if damage_replacement_source_slot_filter(effect).is_some() =>
+        {
+            damage_replacement_source_slot_filter(effect)
+        }
         // CR 115.1a + CR 115.10a: only a declared prevention recipient exposes a
         // selectable target; the mass (`All`) scope is an untargeted population.
         Effect::PreventDamage {
@@ -3124,6 +3162,67 @@ mod suspect_scope_tests {
             extract_target_filter(&prevent(EffectScope::All)).is_none(),
             "mass PreventDamage{{All}} is a population effect, not target-filtered"
         );
+    }
+
+    /// CR 609.7a: Horn of Deafening works against its target, Kry Shield only targets its
+    /// controller's creatures, and both halves of Kiora's prevention are aimed at an opponent.
+    #[test]
+    fn prevention_polarity_follows_the_targets_role() {
+        let creature = || TypedFilter::creature();
+        let prevent = |target, damage_source_filter| Effect::PreventDamage {
+            amount: PreventionAmount::All,
+            amount_dynamic: None,
+            target,
+            recipient_scope: EffectScope::Single,
+            scope: PreventionScope::CombatDamage,
+            damage_source_filter,
+            prevention_duration: None,
+            lifetime: engine::types::ability::RedirectionLifetime::Continuous,
+        };
+        let dealt_by = |source| {
+            prevent(
+                TargetFilter::Any,
+                Some(TargetFilter::And {
+                    filters: vec![
+                        TargetFilter::ParentTargetSlot { index: 0 },
+                        TargetFilter::Typed(source),
+                    ],
+                }),
+            )
+        };
+        let mine = || creature().controller(ControllerRef::You);
+        let theirs = || creature().controller(ControllerRef::Opponent);
+        for (effect, polarity, target) in [
+            (
+                prevent(TargetFilter::Typed(creature()), None),
+                EffectPolarity::Beneficial,
+                Some(creature()),
+            ),
+            (
+                dealt_by(creature()),
+                EffectPolarity::Harmful,
+                Some(creature()),
+            ),
+            (dealt_by(mine()), EffectPolarity::Contextual, Some(mine())),
+            (
+                prevent(TargetFilter::Typed(theirs()), None),
+                EffectPolarity::Harmful,
+                Some(theirs()),
+            ),
+            (
+                prevent(TargetFilter::Any, Some(TargetFilter::ParentTarget)),
+                EffectPolarity::Harmful,
+                None,
+            ),
+        ] {
+            assert_eq!(effect_polarity(&effect), polarity, "{effect:?}");
+            if let Some(target) = target {
+                assert_eq!(
+                    extract_target_filter(&effect),
+                    Some(&TargetFilter::Typed(target))
+                );
+            }
+        }
     }
 
     #[test]
