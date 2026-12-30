@@ -66906,9 +66906,39 @@ fn exclude_parent_target_from_sacrifice_cost(cost: &mut AbilityCost) {
         AbilityCost::Sacrifice(sacrifice) => {
             crate::parser::oracle_target::exclude_parent_target_from_others(&mut sacrifice.target)
         }
+        AbilityCost::PerCounter { base, .. } => exclude_parent_target_from_sacrifice_cost(base),
         // The other selection costs are paid from pools that don't read the ability's
         // targets, and no card prints "another" there on a spell.
-        _ => {}
+        AbilityCost::Mana { .. }
+        | AbilityCost::ManaDynamic { .. }
+        | AbilityCost::Waterbend { .. }
+        | AbilityCost::NinjutsuFamily { .. }
+        | AbilityCost::KeywordCostOfCastSpell { .. }
+        | AbilityCost::Tap
+        | AbilityCost::Untap
+        | AbilityCost::SayPhrase { .. }
+        | AbilityCost::Loyalty { .. }
+        | AbilityCost::PayLife { .. }
+        | AbilityCost::PaySpeed { .. }
+        | AbilityCost::PayEnergy { .. }
+        | AbilityCost::GetPlayerCounters { .. }
+        | AbilityCost::Discard { .. }
+        | AbilityCost::Reveal { .. }
+        | AbilityCost::Behold { .. }
+        | AbilityCost::Exile { .. }
+        | AbilityCost::ExileMaterials { .. }
+        | AbilityCost::ExileWithAggregate { .. }
+        | AbilityCost::CollectEvidence { .. }
+        | AbilityCost::TapCreatures { .. }
+        | AbilityCost::RemoveCounter { .. }
+        | AbilityCost::ReturnToHand { .. }
+        | AbilityCost::Unattach
+        | AbilityCost::UnattachFrom { .. }
+        | AbilityCost::Mill { .. }
+        | AbilityCost::Exert
+        | AbilityCost::Blight { .. }
+        | AbilityCost::EffectCost { .. }
+        | AbilityCost::Unimplemented { .. } => {}
     }
 }
 

@@ -1,7 +1,7 @@
-//! CR 608.2c + CR 110.4: "unless they sacrifice another nonland permanent" on a spell means
-//! another than the spell's target, because a spell is never a permanent (Torment of Venom).
-//! On a permanent's own ability, "another" still means another than that permanent
-//! (Apocalypse Demon).
+//! CR 608.2c + CR 110.4: "unless they sacrifice another nonland permanent" on an instant or
+//! sorcery with a target means another than that target, because an instant or sorcery is
+//! never a permanent (Torment of Venom). On Apocalypse Demon and Demonlord of Ashmouth,
+//! "another" still excludes the Demon itself.
 
 use engine::game::effects::attach::attach_to;
 use engine::game::object_reads::Reader;
@@ -19,6 +19,10 @@ use engine::types::zones::Zone;
 const TORMENT_OF_VENOM: &str = "Put three -1/-1 counters on target creature. Its controller loses 3 life unless they sacrifice another nonland permanent of their choice or discard a card.";
 const FLIGHT: &str = "Enchant creature\nEnchanted creature has flying.";
 const APOCALYPSE_DEMON: &str = "Flying\nApocalypse Demon's power and toughness are each equal to the number of cards in your graveyard.\nAt the beginning of your upkeep, tap this creature unless you sacrifice another creature.";
+
+const DEMONLORD_OF_ASHMOUTH: &str = "Flying\nWhen this creature enters, exile it unless you sacrifice another creature.\nUndying (When this creature dies, if it had no +1/+1 counters on it, return it to the battlefield under its owner's control with a +1/+1 counter on it.)";
+const CLOUDSHIFT: &str =
+    "Exile target creature you control, then return that card to the battlefield under your control.";
 
 /// P0's main phase with Torment of Venom in P0's hand.
 fn torment_scenario() -> (GameScenario, ObjectId) {
@@ -204,4 +208,46 @@ fn apocalypse_demon_still_excludes_itself() {
     assert_eq!(zone(&runner, other), Zone::Graveyard);
     assert_eq!(zone(&runner, demon), Zone::Battlefield);
     assert!(!runner.state().objects[&demon].tapped);
+}
+
+/// CR 400.7: a Demonlord that left and came back is another creature than the one whose
+/// trigger is still on the stack.
+#[test]
+fn demonlord_of_ashmouth_returned_is_another_creature_to_its_old_trigger() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let demonlord = scenario
+        .add_creature_to_hand(P0, "Demonlord of Ashmouth", 5, 4)
+        .with_subtypes(vec!["Demon"])
+        .with_mana_cost(ManaCost::zero())
+        .from_oracle_text_with_keywords(&["Flying", "Undying"], DEMONLORD_OF_ASHMOUTH)
+        .id();
+    let cloudshift = scenario
+        .add_spell_to_hand_from_oracle(P0, "Cloudshift", true, CLOUDSHIFT)
+        .with_mana_cost(ManaCost::zero())
+        .id();
+    let other = scenario.add_creature(P0, "Other Bear", 2, 2).id();
+    let mut runner = scenario.build();
+    runner.cast(demonlord).commit();
+    runner.pass_both_players();
+    assert_eq!(runner.state().stack.len(), 1, "the first trigger waits");
+    runner.cast(cloudshift).target_object(demonlord).commit();
+    runner.pass_both_players();
+    assert_eq!(runner.state().stack.len(), 2, "the return triggers again");
+
+    // The new trigger resolves first. It is about the returned Demonlord.
+    runner.pass_both_players();
+    runner
+        .act(GameAction::PayUnlessCost { pay: true })
+        .expect("P0 chooses to pay");
+    assert_eq!(sacrifice_offer(&runner, P0), [other]);
+    runner
+        .act(GameAction::SelectCards { cards: vec![other] })
+        .expect("the sacrifice is accepted");
+
+    runner.pass_both_players();
+    runner
+        .act(GameAction::PayUnlessCost { pay: true })
+        .expect("P0 chooses to pay");
+    assert_eq!(sacrifice_offer(&runner, P0), [demonlord]);
 }

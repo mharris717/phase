@@ -4726,8 +4726,9 @@ pub(crate) fn eligible_unless_sacrifice_permanents(
     ability: &ResolvedAbility,
     filter: &TargetFilter,
 ) -> Vec<ObjectId> {
-    // CR 608.2c + CR 118.12a: the payer is the filter's "you"; the paused ability supplies its
-    // targets, which "another" may name (Torment of Venom).
+    // CR 608.2c + CR 118.12a: the payer is the filter's "you". "Another" may be measured from
+    // the paused ability's target (Torment of Venom) or from its exact source (CR 400.7,
+    // Demonlord of Ashmouth), so the filter needs that ability.
     let ctx = crate::game::filter::FilterContext::from_ability_with_controller(ability, player);
     state
         .battlefield
