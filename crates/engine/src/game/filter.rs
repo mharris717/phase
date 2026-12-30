@@ -14520,7 +14520,8 @@ fn matches_filter_prop(
             // (fails open). That is safe for the current Radiance class — the
             // resolving `DamageAll` sub-ability always carries the chosen target —
             // but a future reuse in a layer-eval or recipient context would need
-            // the same fallback ladder to avoid a silent double-hit.
+            // the same fallback ladder to avoid a silent double-hit. The
+            // unless-sacrifice pool passes the paused ability, so its targets are bound.
             let is_referenced = if matches!(**reference, TargetFilter::ParentTarget) {
                 source.ability.is_some_and(|ability| {
                     ability

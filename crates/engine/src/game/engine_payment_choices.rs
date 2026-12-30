@@ -1533,8 +1533,7 @@ fn handle_player_scope_token_unless_payment(
                 .to_string(),
         ));
     }
-    let eligible =
-        eligible_unless_sacrifice_permanents(state, player, pending_effect.source_id, target);
+    let eligible = eligible_unless_sacrifice_permanents(state, player, &pending_effect, target);
     if eligible.is_empty() {
         return finish_player_scope_token_unless_payment(state, player, false, events);
     }
@@ -4618,7 +4617,7 @@ pub(crate) fn prepare_unless_selection_payment(
                 let eligible = eligible_unless_sacrifice_permanents(
                     state,
                     player,
-                    pending_effect.source_id,
+                    pending_effect,
                     &sac_cost.target,
                 );
                 if eligible.len() < *count as usize {
@@ -4644,7 +4643,7 @@ pub(crate) fn prepare_unless_selection_payment(
                 let eligible = eligible_unless_sacrifice_permanents(
                     state,
                     player,
-                    pending_effect.source_id,
+                    pending_effect,
                     &sac_cost.target,
                 );
                 if !sacrifice_pool_meets_aggregate_constraint(
@@ -4724,10 +4723,12 @@ pub(crate) fn prepare_unless_selection_payment(
 pub(crate) fn eligible_unless_sacrifice_permanents(
     state: &GameState,
     player: PlayerId,
-    sac_source: ObjectId,
+    ability: &ResolvedAbility,
     filter: &TargetFilter,
 ) -> Vec<ObjectId> {
-    let ctx = crate::game::filter::FilterContext::from_source_with_controller(sac_source, player);
+    // CR 608.2c + CR 118.12a: the payer is the filter's "you"; the paused ability supplies its
+    // targets, which "another" may name (Torment of Venom).
+    let ctx = crate::game::filter::FilterContext::from_ability_with_controller(ability, player);
     state
         .battlefield
         .iter()

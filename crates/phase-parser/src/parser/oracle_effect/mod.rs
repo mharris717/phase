@@ -12459,6 +12459,7 @@ fn parse_effect_clause_with_damage_context_inner(
                 ctx.relative_player_scope.as_ref(),
                 &stripped,
             );
+            exclude_chain_target_from_unless_sacrifice(unless_pay.as_mut(), ctx);
             if unless_pay.is_some() {
                 unless_pay_deferred = unless_pay;
                 (None, stripped)
@@ -60950,6 +60951,7 @@ fn parse_effect_chain_ir_body(
             chain_chosen_player_scope.as_ref(),
             &text,
         );
+        exclude_chain_target_from_unless_sacrifice(unless_pay.as_mut(), ctx);
 
         // CR 701.17a + CR 608.2k: Derive the actor performing this chunk's effect
         // from any actor prefix that was just stripped ("you (may) ", "an
@@ -66879,6 +66881,35 @@ fn rebind_chosen_player_unless_payer(
         return;
     }
     modifier.payer = chosen;
+}
+
+/// CR 608.2c + CR 110.4: an instant or sorcery is never a permanent, so "unless they
+/// sacrifice another <X>" excludes the object the chain targeted, not the spell
+/// (Torment of Venom). A permanent's own "another" keeps naming its source.
+fn exclude_chain_target_from_unless_sacrifice(
+    modifier: Option<&mut UnlessPayModifier>,
+    ctx: &ParseContext,
+) {
+    if !ctx.source_is_instant_or_sorcery() || ctx.chain_declared_object_target.is_none() {
+        return;
+    }
+    if let Some(modifier) = modifier {
+        exclude_parent_target_from_sacrifice_cost(&mut modifier.cost);
+    }
+}
+
+fn exclude_parent_target_from_sacrifice_cost(cost: &mut AbilityCost) {
+    match cost {
+        AbilityCost::OneOf { costs } | AbilityCost::Composite { costs } => costs
+            .iter_mut()
+            .for_each(exclude_parent_target_from_sacrifice_cost),
+        AbilityCost::Sacrifice(sacrifice) => {
+            crate::parser::oracle_target::exclude_parent_target_from_others(&mut sacrifice.target)
+        }
+        // The other selection costs are paid from pools that don't read the ability's
+        // targets, and no card prints "another" there on a spell.
+        _ => {}
+    }
 }
 
 /// CR 115.1 + CR 608.2c: True when an effect clause declares its own player

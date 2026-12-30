@@ -8092,7 +8092,7 @@ fn parse_unless_they_sacrifice_filter(input: &str) -> Option<(AbilityCost, &str)
     }
     // CR 608.2c + CR 118.12a: "they sacrifice" pins the sacrificed permanent
     // to the player paying the unless-cost. Cost payment evaluates filters with
-    // the payer as the source controller (`FilterContext::from_source_with_controller`),
+    // the payer as the source controller (`FilterContext::from_ability_with_controller`),
     // so `ControllerRef::You` is the payer-relative scope for target-player,
     // triggering-player, and scoped-player punishers alike.
     let filter = add_controller(filter, ControllerRef::You);
