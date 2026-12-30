@@ -9238,10 +9238,14 @@ fn parse_for_each_blocking_type(
 ) -> OracleResult<'_, QuantityRef> {
     let (rest, tf) = parse_type_filter_word(input)?;
     let (rest, word) = parse_blocking_referent_word(rest)?;
-    let prop = blocking_subject_prop(match word {
+    let prop = blocking_subject_prop(match (word, subject) {
         // Source-explicit surfaces bind the source whatever the context says.
-        BlockingReferentWord::SourceName => BlockItSubject::Source,
-        BlockingReferentWord::It => subject,
+        (BlockingReferentWord::SourceName, _)
+        | (BlockingReferentWord::It, BlockItSubject::Source) => CombatRelationSubject::Source,
+        // CR 608.2k: "it" names the trigger event's subject.
+        (BlockingReferentWord::It, BlockItSubject::EventSubject) => {
+            CombatRelationSubject::EventParentTarget
+        }
     });
     Ok((
         rest,
@@ -9257,17 +9261,19 @@ fn parse_for_each_blocking_type(
 
 /// CR 509.1g: the property "blocking <subject>" gives a candidate, shared by the
 /// "for each creature blocking it" quantity and the type-phrase suffix.
-pub(crate) fn blocking_subject_prop(subject: BlockItSubject) -> FilterProp {
+pub(crate) fn blocking_subject_prop(subject: CombatRelationSubject) -> FilterProp {
     match subject {
-        BlockItSubject::Source => FilterProp::BlockingSource,
-        // CR 608.2k + CR 509.1g: "it" names the trigger event's subject: the
-        // candidates blocking THAT object, not the source.
-        BlockItSubject::EventSubject => FilterProp::CombatRelation {
+        CombatRelationSubject::Source => FilterProp::BlockingSource,
+        // CR 509.1g: the candidates blocking that object, not the source.
+        CombatRelationSubject::SourceHost
+        | CombatRelationSubject::ParentTarget
+        | CombatRelationSubject::AnaphoricTarget
+        | CombatRelationSubject::EventParentTarget => FilterProp::CombatRelation {
             relation: CombatRelation::BlockPairing {
                 direction: BlockPairDirection::CandidateIsBlocker,
                 scope: None,
             },
-            subject: CombatRelationSubject::EventParentTarget,
+            subject,
         },
     }
 }

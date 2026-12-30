@@ -1934,3 +1934,301 @@ fn sacrificed_attacker_destroys_only_the_creature_that_was_blocking_it() {
     assert_zone(&runner, &[x], Zone::Graveyard, "destroyed");
     assert_zone(&runner, &[y], Zone::Battlefield, "never targeted");
 }
+
+// ── "Blocking enchanted creature": Coils of the Medusa ──────────────────
+
+const COILS_OF_THE_MEDUSA: &str = "Enchant creature\nEnchanted creature gets +1/-1.\nSacrifice this Aura: Destroy all non-Wall creatures blocking enchanted creature.";
+
+/// P0 controls Hill Giant, enchanted by Coils of the Medusa, and Craw Wurm. P1
+/// controls the possible blockers and the bystander Pearled Unicorn.
+struct CoilsBoard {
+    runner: GameRunner,
+    coils: ObjectId,
+    giant: ObjectId,
+    wurm: ObjectId,
+    bears: ObjectId,
+    ogre: ObjectId,
+    wall: ObjectId,
+    courser: ObjectId,
+    unicorn: ObjectId,
+    land: ObjectId,
+    unsummon: ObjectId,
+    cloudshift: ObjectId,
+}
+
+fn coils_board() -> CoilsBoard {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let giant = scenario.add_creature(P0, "Hill Giant", 3, 3).id();
+    let wurm = scenario.add_creature(P0, "Craw Wurm", 6, 4).id();
+    let coils = scenario
+        .add_creature(P0, "Coils of the Medusa", 0, 0)
+        .as_enchantment()
+        .with_subtypes(vec!["Aura"])
+        .from_oracle_text_with_keywords(&["enchant"], COILS_OF_THE_MEDUSA)
+        .id();
+    let land = labyrinth(&mut scenario);
+    let unsummon = scenario
+        .add_spell_to_hand_from_oracle(P0, "Unsummon", true, UNSUMMON)
+        .id();
+    let cloudshift = {
+        let mut spell = scenario.add_spell_to_hand_from_oracle(P0, "Cloudshift", true, CLOUDSHIFT);
+        spell.with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::White],
+            generic: 0,
+        });
+        spell.id()
+    };
+    let bears = scenario.add_creature(P1, "Grizzly Bears", 2, 2).id();
+    let ogre = scenario.add_creature(P1, "Gray Ogre", 2, 2).id();
+    let wall = scenario
+        .add_creature(P1, "Wall of Stone", 0, 8)
+        .with_subtypes(vec!["Wall"])
+        .from_oracle_text_with_keywords(&["Defender"], "Defender (This creature can't attack.)")
+        .id();
+    let courser = scenario.add_creature(P1, "Centaur Courser", 3, 3).id();
+    let unicorn = scenario.add_creature(P1, "Pearled Unicorn", 2, 2).id();
+    let mut runner = scenario.build();
+    attach_to(runner.state_mut(), coils, giant);
+    assert!(
+        runner.state().objects[&giant].attachments.contains(&coils),
+        "reach guard: Hill Giant is enchanted"
+    );
+    CoilsBoard {
+        runner,
+        coils,
+        giant,
+        wurm,
+        bears,
+        ogre,
+        wall,
+        courser,
+        unicorn,
+        land,
+        unsummon,
+        cloudshift,
+    }
+}
+
+impl CoilsBoard {
+    /// Hill Giant and Craw Wurm attack. Grizzly Bears, Gray Ogre and Wall of Stone
+    /// block the Giant, Centaur Courser blocks the Wurm, Pearled Unicorn stays out.
+    fn attack(&mut self) {
+        attack_and_block(
+            &mut self.runner,
+            &[self.giant, self.wurm],
+            &[
+                (self.bears, self.giant),
+                (self.ogre, self.giant),
+                (self.wall, self.giant),
+                (self.courser, self.wurm),
+            ],
+        );
+    }
+
+    /// Sacrifice Coils of the Medusa to its own ability, which waits on the stack.
+    fn sacrifice_coils(&mut self) {
+        let index = self.runner.state().objects[&self.coils]
+            .abilities
+            .iter()
+            .position(|ability| matches!(*ability.effect, Effect::DestroyAll { .. }))
+            .expect("Coils of the Medusa has its destroy ability");
+        activate(&mut self.runner, self.coils, index).expect("activation accepted");
+        assert_zone(
+            &self.runner,
+            &[self.coils],
+            Zone::Graveyard,
+            "sacrificed as a cost",
+        );
+        self.assert_coils_ability_waits();
+    }
+
+    fn assert_coils_ability_waits(&self) {
+        let sources: Vec<_> = self
+            .runner
+            .state()
+            .stack
+            .iter()
+            .map(|entry| entry.source_id)
+            .collect();
+        assert_eq!(
+            sources,
+            vec![self.coils],
+            "reach guard: only the Coils ability is on the stack"
+        );
+        assert!(
+            top_targets(&self.runner).is_empty(),
+            "CR 115.10a: it targets nothing"
+        );
+    }
+
+    /// Both non-Wall blockers of the Giant died and nothing else did.
+    fn assert_only_the_giants_non_wall_blockers_died(&self) {
+        assert_zone(
+            &self.runner,
+            &[self.bears, self.ogre],
+            Zone::Graveyard,
+            "it was blocking the enchanted creature",
+        );
+        assert_zone(
+            &self.runner,
+            &[self.wall],
+            Zone::Battlefield,
+            "a Wall is spared",
+        );
+        assert_zone(
+            &self.runner,
+            &[self.wurm, self.courser, self.unicorn],
+            Zone::Battlefield,
+            "not blocking the enchanted creature",
+        );
+    }
+}
+
+/// C1 (CR 303.4m + CR 509.1g + CR 608.2h): the sacrificed Aura still names the
+/// creature it was attached to. Only the non-Wall creatures blocking that creature
+/// are destroyed: not the Wall that also blocks it, the other attacker's blocker or
+/// the creature that blocks nothing. Base destroyed every non-Wall creature.
+#[test]
+fn coils_of_the_medusa_destroys_only_non_wall_blockers_of_its_host() {
+    let mut board = coils_board();
+    board.attack();
+    board.sacrifice_coils();
+    drain_stack(&mut board.runner, "resolve Coils of the Medusa");
+
+    board.assert_only_the_giants_non_wall_blockers_died();
+    assert_zone(
+        &board.runner,
+        &[board.giant],
+        Zone::Battlefield,
+        "the enchanted creature blocks nothing",
+    );
+    let combat = board.runner.state().combat.as_ref().expect("still combat");
+    assert!(
+        combat.blocker_to_attacker[&board.wall].contains(&board.giant),
+        "reach guard: the Wall is still blocking the Giant"
+    );
+}
+
+/// C2 (CR 608.2h): Hill Giant is returned to its owner's hand in response. The
+/// creatures that were blocking it as it left, and still are blocking creatures,
+/// are destroyed.
+#[test]
+fn coils_of_the_medusa_host_bounced_in_response_still_destroys_its_blockers() {
+    let mut board = coils_board();
+    board.attack();
+    board.sacrifice_coils();
+    let (unsummon, giant) = (board.unsummon, board.giant);
+    cast_at(&mut board.runner, unsummon, giant, &[ManaType::Blue]);
+    pass_until(&mut board.runner, "Unsummon resolves", |state| {
+        state.objects[&giant].zone == Zone::Hand
+    });
+    board.assert_coils_ability_waits();
+    drain_stack(&mut board.runner, "resolve Coils of the Medusa");
+
+    board.assert_only_the_giants_non_wall_blockers_died();
+}
+
+/// C3 (CR 400.7 + CR 608.2h): Hill Giant is blinked in response. The returned Giant
+/// is a new object that nothing blocks; the ability still answers from the blocks of
+/// the Giant that was enchanted.
+#[test]
+fn coils_of_the_medusa_host_blinked_in_response_still_destroys_its_blockers() {
+    let mut board = coils_board();
+    board.attack();
+    let incarnation_before = board.runner.state().objects[&board.giant].incarnation;
+    board.sacrifice_coils();
+    let (cloudshift, giant) = (board.cloudshift, board.giant);
+    cast_at(&mut board.runner, cloudshift, giant, &[ManaType::White]);
+    pass_until(&mut board.runner, "Cloudshift resolves", |state| {
+        state.objects[&cloudshift].zone == Zone::Graveyard
+    });
+    board.assert_coils_ability_waits();
+    let state = board.runner.state();
+    let returned = state
+        .battlefield
+        .iter()
+        .copied()
+        .find(|id| state.objects[id].name == "Hill Giant")
+        .expect("reach guard: the Giant returned");
+    assert!(
+        state.objects[&returned].incarnation > incarnation_before,
+        "CR 400.7: the returned Giant is a new object"
+    );
+    let combat = state.combat.as_ref().expect("still combat");
+    assert!(
+        combat.attackers.iter().all(|a| a.object_id != returned),
+        "reach guard: the new object is not attacking"
+    );
+    drain_stack(&mut board.runner, "resolve Coils of the Medusa");
+
+    board.assert_only_the_giants_non_wall_blockers_died();
+}
+
+/// C4 (CR 506.4): Labyrinth of Skophos removes Grizzly Bears from combat in response.
+/// They are no longer blocking the enchanted creature and survive; Gray Ogre still is
+/// and dies.
+#[test]
+fn coils_of_the_medusa_spares_a_blocker_removed_from_combat_in_response() {
+    let mut board = coils_board();
+    board.attack();
+    board.sacrifice_coils();
+    let (land, bears) = (board.land, board.bears);
+    remove_from_combat_with_labyrinth(&mut board.runner, land, bears);
+    board.assert_coils_ability_waits();
+    drain_stack(&mut board.runner, "resolve Coils of the Medusa");
+
+    assert_zone(
+        &board.runner,
+        &[board.ogre],
+        Zone::Graveyard,
+        "still blocking the enchanted creature",
+    );
+    assert_zone(
+        &board.runner,
+        &[
+            board.bears,
+            board.wall,
+            board.courser,
+            board.unicorn,
+            board.giant,
+            board.wurm,
+        ],
+        Zone::Battlefield,
+        "not a non-Wall creature blocking the enchanted creature",
+    );
+}
+
+/// C5 (CR 509.1g): nothing blocks the enchanted creature, outside combat or while only
+/// the other attacker is blocked, so nothing is destroyed. Base destroyed every
+/// non-Wall creature.
+#[test]
+fn coils_of_the_medusa_destroys_nothing_while_its_host_is_unblocked() {
+    for in_combat in [false, true] {
+        let mut board = coils_board();
+        if in_combat {
+            attack_and_block(
+                &mut board.runner,
+                &[board.giant, board.wurm],
+                &[(board.courser, board.wurm)],
+            );
+        }
+        board.sacrifice_coils();
+        drain_stack(&mut board.runner, "resolve Coils of the Medusa");
+
+        assert_zone(
+            &board.runner,
+            &[
+                board.giant,
+                board.wurm,
+                board.bears,
+                board.ogre,
+                board.wall,
+                board.courser,
+                board.unicorn,
+            ],
+            Zone::Battlefield,
+            "nothing blocks the enchanted creature",
+        );
+    }
+}

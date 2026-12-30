@@ -23557,8 +23557,9 @@ fn combat_relation_subject_binding_diverges(
         CombatRelationSubject::ParentTarget | CombatRelationSubject::AnaphoricTarget => true,
         // CR 400.7: the source object, carried by the `TriggerSourceContext` on
         // both legs — the same authority `ObjectScope::Source` is adjudicated
-        // non-divergent under.
-        CombatRelationSubject::Source => false,
+        // non-divergent under. Its attachment host is carried the same way, as
+        // for `FilterProp::EnchantedBy`.
+        CombatRelationSubject::Source | CombatRelationSubject::SourceHost => false,
         // CR 603.2: reads `state.current_trigger_event` alone, like
         // `PlayerFilter::TriggeringPlayer` — the fire-time leg sees `None`,
         // so the hoist must decline.
@@ -41600,6 +41601,12 @@ pub mod tests {
                 &crate::types::ability::CombatRelationSubject::Source
             ),
             "CR 400.7: the source is carried by the `TriggerSourceContext`"
+        );
+        assert!(
+            !combat_relation_subject_binding_diverges(
+                &crate::types::ability::CombatRelationSubject::SourceHost
+            ),
+            "CR 303.4m: the source's host is carried by the `TriggerSourceContext`"
         );
         for scope in [
             crate::types::ability::PtValueScope::Current,

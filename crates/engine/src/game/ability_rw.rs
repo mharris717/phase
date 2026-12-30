@@ -3093,7 +3093,7 @@ fn member_bound_filter_prop(p: &FilterProp) -> bool {
             to: AttachmentReferent::Host { filter },
         } => member_bound_target_filter(filter),
         // CR 509.1g + CR 608.2h + CR 603.3b: a source-subject combat relation reads
-        // that member's own pairings (live combat, or its departure row's
+        // that member's own pairings, or its host's (live combat, or its departure row's
         // `block_pairs` once it has left) or its own block-history records, so
         // two co-triggering sources touch different creatures and are not one
         // shared function. Two such triggers from one event must prompt (the
@@ -3104,7 +3104,7 @@ fn member_bound_filter_prop(p: &FilterProp) -> bool {
         // `targets`, so `trigger_has_no_ordering_input` refuses the group first.
         FilterProp::CombatRelation {
             relation: _,
-            subject: CombatRelationSubject::Source,
+            subject: CombatRelationSubject::Source | CombatRelationSubject::SourceHost,
         } => true,
         FilterProp::CombatRelation {
             relation: _,
@@ -9272,15 +9272,17 @@ mod tests {
         ResolvedAbility::new(effect, vec![], ObjectId(1), PlayerId(0))
     }
 
-    /// CR 603.3b: only a `Source` subject is a per-member referent.
+    /// CR 603.3b: only a `Source` or `SourceHost` subject is a per-member referent,
+    /// and only `Source` names the dies-together `SourceCombatPairing` row.
     /// A target subject, in either form, is closed by the target gate, so it binds
     /// no member and names no `SourceCombatPairing` row.
     #[test]
     fn combat_relation_subject_decides_member_binding() {
-        for (subject, bound) in [
-            (CombatRelationSubject::Source, true),
-            (CombatRelationSubject::ParentTarget, false),
-            (CombatRelationSubject::AnaphoricTarget, false),
+        for (subject, bound, pairing) in [
+            (CombatRelationSubject::Source, true, true),
+            (CombatRelationSubject::SourceHost, true, false),
+            (CombatRelationSubject::ParentTarget, false, false),
+            (CombatRelationSubject::AnaphoricTarget, false, false),
         ] {
             let profile = ability_rw_profile(&ra(Effect::DestroyAll {
                 target: TargetFilter::Typed(TypedFilter::creature().properties(vec![
@@ -9297,7 +9299,7 @@ mod tests {
             assert_eq!(profile.reads_member_bound(), bound, "{subject:?}");
             assert_eq!(
                 profile.member_binding.names_source_combat_pairing(),
-                bound,
+                pairing,
                 "{subject:?}"
             );
         }

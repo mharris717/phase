@@ -7599,13 +7599,15 @@ fn detect_cast_mana_source_qualifier(
 
 /// The `CombatRelationSubject` a pairing clause's subject denotes when it is
 /// represented: the source for "it" / "~" / "this creature", the parent
-/// target for "target creature".
+/// target for "target creature". The pairing grammar this audit reads names no
+/// attachment host; its arm is the word's own denotation.
 fn pairing_subject_of(word: CombatRelationSubjectWord) -> CombatRelationSubject {
     match word {
         CombatRelationSubjectWord::Pronoun | CombatRelationSubjectWord::SelfName => {
             CombatRelationSubject::Source
         }
         CombatRelationSubjectWord::TargetCreature => CombatRelationSubject::ParentTarget,
+        CombatRelationSubjectWord::SourceHost => CombatRelationSubject::SourceHost,
         // The pairing grammar never produces either demonstrative ("that
         // creature", "one of those creatures"); the arm keeps the match exhaustive.
         CombatRelationSubjectWord::Demonstrative | CombatRelationSubjectWord::OneOfThose => {

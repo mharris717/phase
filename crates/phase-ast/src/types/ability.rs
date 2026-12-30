@@ -8076,6 +8076,11 @@ pub enum CrewRelation {
 pub enum CombatRelationSubject {
     /// The source object of the resolving spell or ability.
     Source,
+    /// CR 303.4m + CR 301.5f: the creature the ability's source is attached to ("blocking
+    /// enchanted creature", Coils of the Medusa; "blocking equipped creature", Plasma Caster).
+    /// Not a target (CR 115.10a). Read through the same host authority as
+    /// `FilterProp::EnchantedBy`, so it still answers when the source was sacrificed as a cost.
+    SourceHost,
     /// The first selected object target of the resolving spell or ability.
     ParentTarget,
     /// CR 608.2c + CR 115.10a: a target an EARLIER instruction of the same spell

@@ -12560,6 +12560,7 @@ pub(crate) fn refers_to_source_host(
 /// source that moved (as a cost or in response) still names its host and a host that
 /// left and returned is a new object (CR 400.7). With no resolving ability (a static,
 /// or matching a trigger's event) the source context's own attachment answers.
+/// Only a live host answers here; [`source_host_ref`] also names one that has left.
 fn source_host_object(state: &GameState, source: &SourceContext<'_>) -> Option<ObjectId> {
     match source.ability {
         Some(ability) if ability.source_id == source.id => {
@@ -12964,9 +12965,33 @@ fn announced_target_incarnation(
         .or_else(|| live_incarnation(state, id))
 }
 
+/// CR 303.4m + CR 301.5f + CR 608.2h: the incarnation the ability's source is, or was last,
+/// attached to. A host that has left still answers, pinned to the object that left, so its last
+/// known block pairings can be read; [`source_host_object`] answers for a live host only, which
+/// is what "is the enchanted creature" needs. With no resolving ability (a static, or matching a
+/// trigger's event) the source context's own attachment answers.
+fn source_host_ref(state: &GameState, source: &SourceContext<'_>) -> Option<ObjectIncarnationRef> {
+    match source.ability {
+        Some(ability) if ability.source_id == source.id => {
+            match crate::game::targeting::source_attachment_host_provenance(state, ability) {
+                HostProvenance::Live(host) => Some(host),
+                HostProvenance::Departed { record, .. } => state.zone_changes_this_turn[record]
+                    .trigger_source_context()
+                    .map(|context| context.identity.reference),
+                HostProvenance::Unknown => None,
+            }
+        }
+        _ => source
+            .attached_to
+            .and_then(|host| host.as_object())
+            .and_then(|host| live_incarnation(state, host)),
+    }
+}
+
 /// CR 400.7 + CR 608.2c + CR 608.2h + CR 608.2i: The exact incarnations
 /// `subject` names. `Source` names the filter's source
-/// ([`combat_relation_source_ref`]). `ParentTarget` names the ability's first
+/// ([`combat_relation_source_ref`]). `SourceHost` names what that source is, or
+/// was last, attached to ([`source_host_ref`]). `ParentTarget` names the ability's first
 /// object target (Trial's same-instruction slot). `AnaphoricTarget` names every
 /// object target an earlier instruction announced ("one of those creatures",
 /// Triton Tactics; a singular "it"/"that creature" has one), each by the
@@ -13022,6 +13047,7 @@ fn combat_relation_subject_refs(
         CombatRelationSubject::Source => combat_relation_source_ref(state, source)
             .into_iter()
             .collect(),
+        CombatRelationSubject::SourceHost => source_host_ref(state, source).into_iter().collect(),
         CombatRelationSubject::ParentTarget => source
             .ability
             .and_then(|ability| {

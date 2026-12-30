@@ -8217,7 +8217,8 @@ fn parse_crewed_by_source_suffix(text: &str) -> Option<(FilterProp, usize)> {
 /// an earlier instruction's target only when the parse context supplies that
 /// antecedent, `Demonstrative` names an earlier instruction's target the same
 /// way, `OneOfThose` names any of the creature targets an earlier instruction
-/// announced, and `TargetCreature` names the ability's first object target.
+/// announced, `TargetCreature` names the ability's first object target, and
+/// `SourceHost` names the creature the ability's source is attached to.
 /// `resolve_relation_subject` is the single binding authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CombatRelationSubjectWord {
@@ -8232,6 +8233,9 @@ pub(crate) enum CombatRelationSubjectWord {
     /// "one of those creatures" — any member of the plural antecedent an earlier
     /// instruction announced.
     OneOfThose,
+    /// "enchanted creature" / "equipped creature": what the ability's source is
+    /// attached to.
+    SourceHost,
 }
 
 /// The grammatical form of a postnominal current-block-pairing clause.
@@ -8268,6 +8272,19 @@ fn parse_source_subject_word(input: &str) -> OracleResult<'_, CombatRelationSubj
         value(
             CombatRelationSubjectWord::SelfName,
             alt((tag("~"), tag("this creature"))),
+        ),
+    ))
+    .parse(input)
+}
+
+/// The subject of "blocking <subject>": the ability's source, or the creature it is
+/// attached to (CR 303.4m + CR 301.5f).
+fn parse_blocked_subject_word(input: &str) -> OracleResult<'_, CombatRelationSubjectWord> {
+    alt((
+        parse_source_subject_word,
+        value(
+            CombatRelationSubjectWord::SourceHost,
+            alt((tag("enchanted creature"), tag("equipped creature"))),
         ),
     ))
     .parse(input)
@@ -8366,10 +8383,11 @@ fn parse_current_pairing_suffix(
     preceded(
         tag(" "),
         alt((
-            // CR 509.1g + CR 608.2c: "blocking <it|~|this creature>", bare or as
-            // the relative clause "that's blocking it" (Arc Spitter, Labyrinth
-            // Raptor) — the creatures currently blocking the named creature
-            // (Plague Wight's "each creature blocking it"). A negated intro
+            // CR 509.1g + CR 608.2c: "blocking <it|~|this creature|enchanted
+            // creature|equipped creature>", bare or as the relative clause "that's
+            // blocking it" (Arc Spitter, Labyrinth Raptor) — the creatures currently
+            // blocking the named creature (Plague Wight's "each creature blocking
+            // it", Coils of the Medusa's "blocking enchanted creature"). A negated intro
             // ("that isn't blocking it") is declined. Tried before the pairing
             // clause; its "blocking or blocked by" head fails the subject-word
             // parse here, so the two never overlap. Only the relative-clause form
@@ -8378,7 +8396,7 @@ fn parse_current_pairing_suffix(
                 alt((
                     delimited(
                         tag("blocking "),
-                        parse_source_subject_word,
+                        parse_blocked_subject_word,
                         parse_relation_word_boundary,
                     ),
                     delimited(
@@ -8386,7 +8404,7 @@ fn parse_current_pairing_suffix(
                             alt((tag("that's "), tag("that is "), tag("that are "))),
                             tag("blocking "),
                         ),
-                        parse_source_subject_word,
+                        parse_blocked_subject_word,
                         parse_current_pairing_end,
                     ),
                 )),
@@ -8717,7 +8735,8 @@ enum CombatClauseKind {
 /// The single subject-binding authority. CR 608.2c + CR 115.10a: a pronoun or demonstrative
 /// bound to an earlier instruction's target, or "one of those creatures" bound to the
 /// creature targets an earlier instruction announced, gives `AnaphoricTarget`. A self-reference, or a
-/// pronoun whose antecedent is the source, gives `Source`. Any other antecedent, or none,
+/// pronoun whose antecedent is the source, gives `Source`. "Enchanted creature" or "equipped
+/// creature" gives `SourceHost` (CR 303.4m + CR 301.5f). Any other antecedent, or none,
 /// has no subject, and the clause stays unconsumed.
 ///
 /// CR 608.2k + CR 509.3c: in a pairing clause a bare "it" whose antecedent is the
@@ -8733,6 +8752,7 @@ fn resolve_relation_subject(
     };
     match word {
         CombatRelationSubjectWord::SelfName => Some(CombatRelationSubject::Source),
+        CombatRelationSubjectWord::SourceHost => Some(CombatRelationSubject::SourceHost),
         CombatRelationSubjectWord::Pronoun
             if names_earlier_target(ctx.object_pronoun_ref.as_ref()) =>
         {
@@ -8785,9 +8805,11 @@ fn resolve_relation_subject(
 ///   the static-subject grammar in `oracle_static::shared`.
 /// * CR 509.1g: the active voice of the same current pairing — "<it|~|this
 ///   creature><'s| is> blocking" (`parse_source_is_blocking_clause`, the
-///   `BlockedBy` relation), and "[that's] blocking <it|~|this creature>"
-///   (Labyrinth Raptor, Arc Spitter): the candidates blocking the ability's
-///   source or the becomes-blocked trigger's attacker (`blocking_subject_prop`).
+///   `BlockedBy` relation), and "[that's] blocking <it|~|this
+///   creature|enchanted creature|equipped creature>" (Labyrinth Raptor, Arc
+///   Spitter, Coils of the Medusa, Plasma Caster): the candidates blocking the
+///   ability's source, the becomes-blocked trigger's attacker, or the creature
+///   the source is attached to (`blocking_subject_prop`).
 ///   The "it's blocking" and "that's blocking it" forms decline a time window;
 ///   the bare "blocking it" form leaves one in the remainder.
 ///
@@ -8815,13 +8837,7 @@ fn parse_combat_relation_suffix(text: &str, ctx: &ParseContext) -> Option<(Filte
     let (rest, (form, word)) = parse_current_pairing_suffix(text).ok()?;
     let subject = resolve_relation_subject(word, CombatClauseKind::Pairing, ctx)?;
     let prop = match form {
-        CurrentPairingForm::BlocksSubject => nom_quantity::blocking_subject_prop(match subject {
-            CombatRelationSubject::Source => BlockItSubject::Source,
-            CombatRelationSubject::EventParentTarget => BlockItSubject::EventSubject,
-            CombatRelationSubject::ParentTarget | CombatRelationSubject::AnaphoricTarget => {
-                return None
-            }
-        }),
+        CurrentPairingForm::BlocksSubject => nom_quantity::blocking_subject_prop(subject),
         CurrentPairingForm::Relation(form) => FilterProp::CombatRelation {
             relation: form.relation(),
             subject,
@@ -17037,6 +17053,7 @@ mod tests {
                 Some(CombatRelationSubject::AnaphoricTarget)
             }
             CombatRelationSubjectWord::TargetCreature => Some(CombatRelationSubject::ParentTarget),
+            CombatRelationSubjectWord::SourceHost => Some(CombatRelationSubject::SourceHost),
         })
     }
 
@@ -17886,6 +17903,97 @@ mod tests {
             };
             assert_eq!(typed.properties, vec![expected], "{text}");
         }
+    }
+
+    /// CR 509.1g + CR 303.4m + CR 301.5f: "blocking enchanted creature" (Coils of
+    /// the Medusa) and "that's blocking equipped creature" (Plasma Caster) name the
+    /// creature the source is attached to. The plural "enchanted creatures" is no
+    /// single host, so its clause stays unread; no printed card has it here (the
+    /// nearest is Temple Thief's "can't be blocked by enchanted creatures").
+    #[test]
+    fn type_phrase_folds_blocking_host_clause() {
+        let blocking_host = pairing_creatures(
+            CombatRelation::BlockPairing {
+                direction: BlockPairDirection::CandidateIsBlocker,
+                scope: None,
+            },
+            CombatRelationSubject::SourceHost,
+        );
+        for lead in [
+            "creatures blocking",
+            "creature that's blocking",
+            "creatures that are blocking",
+        ] {
+            for host in ["enchanted creature", "equipped creature"] {
+                let text = format!("{lead} {host}");
+                let (filter, rest) =
+                    parse_type_phrase_folding_with_ctx(&text, &mut ParseContext::default());
+                assert_eq!(rest, "", "{text}");
+                assert_eq!(filter, blocking_host, "{text}");
+            }
+        }
+        for clause in [
+            " blocking enchanted creatures",
+            " that's blocking equipped creatures",
+        ] {
+            let text = format!("creature{clause}");
+            let (filter, rest) =
+                parse_type_phrase_folding_with_ctx(&text, &mut ParseContext::default());
+            assert_eq!(rest, clause, "{text}");
+            assert_eq!(
+                filter,
+                TargetFilter::Typed(TypedFilter::creature()),
+                "{text}"
+            );
+        }
+    }
+
+    /// SHAPE (CR 115.1 + CR 301.5f): Plasma Caster's target is a creature blocking the
+    /// equipped creature, and no part of the target phrase is dropped. The card stays
+    /// unsupported through its unread "Otherwise".
+    #[test]
+    fn plasma_caster_target_is_restricted_to_blockers_of_the_equipped_creature() {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            "Equipped creature gets +1/+1.\nWhenever equipped creature attacks, you get {E}{E} (two energy counters).\nPay {E}{E}: Choose target creature that's blocking equipped creature. Flip a coin. If you win the flip, exile the chosen creature. Otherwise, this Equipment deals 1 damage to it.\nEquip {2}",
+            "Plasma Caster",
+            &["Equip".to_string()],
+            &["Artifact".to_string()],
+            &["Equipment".to_string()],
+        );
+        let (ability, target) = parsed
+            .abilities
+            .iter()
+            .find_map(|ability| match &*ability.effect {
+                Effect::TargetOnly { target } => Some((ability, target)),
+                _ => None,
+            })
+            .expect("the energy ability chooses a target");
+        assert_eq!(
+            target,
+            &pairing_creatures(
+                CombatRelation::BlockPairing {
+                    direction: BlockPairDirection::CandidateIsBlocker,
+                    scope: None,
+                },
+                CombatRelationSubject::SourceHost,
+            )
+        );
+        assert!(
+            !parsed
+                .parse_warnings
+                .iter()
+                .any(|warning| matches!(warning, OracleDiagnostic::TargetFallback { .. })),
+            "the whole target phrase is read: {:?}",
+            parsed.parse_warnings
+        );
+        let mut chain = std::iter::successors(Some(ability), |link| link.sub_ability.as_deref());
+        assert!(
+            chain.any(|link| matches!(
+                &*link.effect,
+                Effect::Unimplemented { name, .. } if name == "otherwise"
+            )),
+            "the unread \"Otherwise\" still reports a gap"
+        );
     }
 
     /// CR 608.2k: a bare "it" subject of the pairing clause binds the source

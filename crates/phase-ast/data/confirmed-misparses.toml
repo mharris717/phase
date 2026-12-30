@@ -284,7 +284,6 @@ face = [
   { key = "cobra trap", class = "cost_wrong", clauses = ["If a noncreature permanent under your control was destroyed this turn by a spell or ability an opponent controlled, you may pay {G} rather than pay this spell's mana cost."] },
   { key = "cocoon", class = "condition_wrong", clauses = ["Enchanted creature doesn't untap during your untap step if this Aura has a pupa counter on it.", "If you can't, sacrifice it, put a +1/+1 counter on enchanted creature, and that creature gains flying."] },
   { key = "codecracker hound", class = "wrong_zone", clauses = ["Put one into your hand and the other into your graveyard."] },
-  { key = "coils of the medusa", class = "dropped_qualifier", clauses = ["Sacrifice this Aura: Destroy all non-Wall creatures blocking enchanted creature."] },
   { key = "common black removal", class = "missing_effect", clauses = ["Destroy target creature, then —", "That creature's controller mills cards equal to its power."] },
   { key = "complicate", class = "wrong_player", clauses = ["When you cycle this card, you may counter target spell unless its controller pays {1}."] },
   { key = "concealed weapon", class = "wrong_object", clauses = ["When this Equipment is turned face up, attach it to target creature you control."] },

@@ -301,11 +301,11 @@ fn filter_prop_deps(prop: &FilterProp) -> RetargetDeps {
             CombatRelationSubject::ParentTarget | CombatRelationSubject::AnaphoricTarget => {
                 RetargetDeps::AllPositions
             }
-            // Neither reads a declared slot: the resolving object, and the
-            // unannounced event narrowing.
-            CombatRelationSubject::Source | CombatRelationSubject::EventParentTarget => {
-                RetargetDeps::Independent
-            }
+            // None reads a declared slot: the resolving object, what it is
+            // attached to, and the unannounced event narrowing.
+            CombatRelationSubject::Source
+            | CombatRelationSubject::SourceHost
+            | CombatRelationSubject::EventParentTarget => RetargetDeps::Independent,
         },
         FilterProp::Attacking { defender, .. } => defender
             .as_ref()
@@ -1386,7 +1386,7 @@ mod attached_set_retarget_tests {
     }
 
     /// CR 115.7e: a target subject reads the final target set, in either form, and
-    /// a `Source` subject reads none of it. No board reaches the `AnaphoricTarget`
+    /// a `Source` or `SourceHost` subject reads none of it. No board reaches the `AnaphoricTarget`
     /// row: the arm runs only for a slot's filter, and a slot filter with this
     /// subject has no legal target at announcement.
     #[test]
@@ -1401,6 +1401,7 @@ mod attached_set_retarget_tests {
                 RetargetDeps::AllPositions,
             ),
             (CombatRelationSubject::Source, RetargetDeps::Independent),
+            (CombatRelationSubject::SourceHost, RetargetDeps::Independent),
         ] {
             let prop = FilterProp::CombatRelation {
                 relation: crate::types::ability::CombatRelation::BlockPairing {
