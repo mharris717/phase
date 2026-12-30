@@ -878,6 +878,91 @@ pub(crate) fn emit_targeting_events(
     }
 }
 
+/// The targets the stack entry `entry_id` declares now, each with the
+/// incarnation it was chosen as.
+pub(crate) fn stack_entry_declared_targets(
+    state: &GameState,
+    entry_id: ObjectId,
+) -> Vec<super::ability_utils::DeclaredTargetEntry> {
+    let Some(entry) = state.stack.iter().find(|entry| entry.id == entry_id) else {
+        return Vec::new();
+    };
+    match &entry.kind {
+        StackEntryKind::KeywordAction {
+            action:
+                crate::types::ability::KeywordAction::Equip {
+                    target_creature, ..
+                },
+        } => vec![super::ability_utils::DeclaredTargetEntry {
+            target: TargetRef::Object(target_creature.object_id),
+            pin: Some(*target_creature),
+        }],
+        _ => entry.ability().map_or_else(
+            Vec::new,
+            super::ability_utils::declared_target_entries_in_chain,
+        ),
+    }
+}
+
+/// CR 115.7 + CR 707.10c + CR 603.2e: emit `BecomesTarget` for the targets the
+/// stack entry `entry_id` declares and `previous` did not, once each, and
+/// collect the triggers that see them. A copy put onto the stack has no
+/// previous targets; a spell or ability whose targets were changed had the ones
+/// it was announced with, and a target it keeps doesn't become one again. A
+/// copied target that has since changed zones (CR 400.7) is not targeted.
+///
+/// The triggers are collected here because the action that emits the events
+/// can end on the next copy's or the resolution's prompt, which the
+/// priority-time trigger scan never sees.
+pub(crate) fn emit_new_stack_entry_targets(
+    state: &mut GameState,
+    entry_id: ObjectId,
+    previous: &[super::ability_utils::DeclaredTargetEntry],
+    events: &mut Vec<GameEvent>,
+) {
+    use crate::types::events::{AbilityTargeter, Targeter};
+    let mut targets: Vec<TargetRef> = Vec::new();
+    for declared in stack_entry_declared_targets(state, entry_id) {
+        if previous.contains(&declared)
+            || declared.pin.is_some_and(|pin| !pin.is_current(state))
+            || targets.contains(&declared.target)
+        {
+            continue;
+        }
+        targets.push(declared.target);
+    }
+    let Some(entry) = state.stack.iter().find(|entry| entry.id == entry_id) else {
+        return;
+    };
+    let ability_targeter = |kind| {
+        Some(Targeter::Ability(AbilityTargeter {
+            kind,
+            stack_entry: Some(entry_id),
+        }))
+    };
+    let targeter = match entry.kind {
+        StackEntryKind::Spell { .. } => spell_targeter(state, entry_id),
+        StackEntryKind::TriggeredAbility { .. } => {
+            ability_targeter(crate::types::ability::StackAbilityKind::Triggered)
+        }
+        StackEntryKind::ActivatedAbility { .. } | StackEntryKind::KeywordAction { .. } => {
+            ability_targeter(crate::types::ability::StackAbilityKind::Activated)
+        }
+        // CR 510.1: a combat damage entry has no targets.
+        StackEntryKind::CombatDamage { .. } => return,
+    };
+    let emitted_from = events.len();
+    emit_targeting_events(
+        state,
+        &targets,
+        entry.source_id,
+        stack::stack_object_controller(state, entry),
+        targeter,
+        events,
+    );
+    super::engine::collect_copy_cast_observers(state, events, emitted_from);
+}
+
 /// CR 602.2a + CR 603.3d + CR 113.7a: the ability of `source_id` whose targets
 /// were declared before it had a stack entry is now the entry `placed` names;
 /// record that on `event` if it is one of that declaration's `BecomesTarget`

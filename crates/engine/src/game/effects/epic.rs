@@ -209,6 +209,7 @@ pub(crate) fn resolve(
         return Ok(());
     }
 
+    crate::game::casting::emit_new_stack_entry_targets(state, copy_id, &[], events);
     events.push(GameEvent::EffectResolved {
         kind: EffectKind::from(&ability.effect),
         source_id: ability.source_id,

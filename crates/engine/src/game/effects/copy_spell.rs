@@ -59,6 +59,8 @@ pub fn resolve(
         // EffectResolved deferred until after retarget choice completes.
         return Ok(());
     }
+    // CR 707.10: with nothing left to choose, the copy's targets are settled.
+    crate::game::casting::emit_new_stack_entry_targets(state, copy_id, &[], events);
     emit_copy_resolved(ability.source_id, events);
     drain_spell_copied_observer_triggers(state, events, copied_spell.is_some());
     Ok(())
@@ -797,8 +799,11 @@ pub(super) fn publish_batch(
 ) {
     let mut published = Vec::with_capacity(copies.len());
     for copy in copies {
+        let copy_id = copy.entry.id;
         published.push(spell_copied_event(&copy));
         publish(state, copy, events);
+        // CR 707.10c: a batch chose its targets before any copy was published.
+        crate::game::casting::emit_new_stack_entry_targets(state, copy_id, &[], events);
     }
     let mut copied_spell = false;
     for event in published {

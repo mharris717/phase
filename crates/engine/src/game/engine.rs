@@ -13836,6 +13836,8 @@ fn finalize_copy_walk(
         super::casting_costs::commit_copy_cast(state, walk.copy_id, walk.player, events)?;
         collect_copy_cast_observers(state, events, cast_start);
     }
+    // CR 707.10c + CR 601.2c: the copy's targets are the ones it now has.
+    super::casting::emit_new_stack_entry_targets(state, walk.copy_id, &[], events);
     // CR 603.3 + CR 603.3b: the latched observers wait in `deferred_triggers`.
     // Once the offering resolution has finished, the post-action pipeline
     // collects that action's fresh observers into the same queue and puts the
@@ -13851,6 +13853,8 @@ fn finalize_copy_walk(
 /// parked in `deferred_triggers` (put on the stack at the next priority, as
 /// before), and their occurrences are claimed so the post-action scan does
 /// not collect them a second time (CR 603.2c).
+/// Also collects the `BecomesTarget` events of a copy or retarget
+/// (`casting::emit_new_stack_entry_targets`).
 pub(super) fn collect_copy_cast_observers(
     state: &mut GameState,
     events: &[GameEvent],
@@ -22167,11 +22171,13 @@ fn apply_retarget(
         },
     )?;
     let entry_id = state.stack[stack_entry_index].id;
+    let previous = super::casting::stack_entry_declared_targets(state, entry_id);
     super::stack::edit_stack_entry(state, entry_id, |entry| {
         if let Some(stack_ability_mut) = entry.ability_mut() {
             *stack_ability_mut = mutated;
         }
     });
+    super::casting::emit_new_stack_entry_targets(state, entry_id, &previous, events);
 
     complete_retarget(state, events, player)
 }
