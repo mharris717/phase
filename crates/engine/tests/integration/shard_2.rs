@@ -364,6 +364,7 @@ mod cityscape_leveler_powerstone;
 mod civilized_scholar_discard_transform;
 mod claim_jumper_repeat;
 mod clash_of_elements;
+mod clash_opponent_is_that_player;
 mod cleanup_and_priority_windows;
 mod cleanup_control_reversion_triggers;
 mod cleanup_discard_trigger_pipeline;

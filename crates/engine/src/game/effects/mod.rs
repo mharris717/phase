@@ -18499,6 +18499,14 @@ pub(crate) fn finish_clash_resolution(
             tail.mirror_targets_from(ability);
         }
         apply_parent_chain_context(&mut tail, ability, None, state);
+        // CR 701.30b + CR 608.2c: "that player" in the rest of the effect is the
+        // opponent chosen for this clash, recorded like any other chosen player.
+        if let Some(opponent) = clash.opponent {
+            let mut chosen = ability.chosen_players.clone();
+            chosen.push(opponent);
+            tail.set_chosen_players_recursive(&chosen);
+            tail.record_prior_player_choice(opponent);
+        }
         tail.context.optional_effect_performed = clash.result == Some(ClashResult::Won);
         // CR 701.30d + CR 608.2c: this immediate rider reads THIS clash,
         // not an enclosing ETB trigger retained in the continuation context.

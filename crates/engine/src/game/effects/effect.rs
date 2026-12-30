@@ -7,12 +7,13 @@ use crate::game::quantity::{
 };
 use crate::types::ability::{
     quantity_expr_uses_recipient, ContinuousModification, ControllerRef, Duration, Effect,
-    EffectError, EffectKind, QuantityExpr, QuantityRef, ResolvedAbility, StaticCondition,
-    StaticDefinition, TargetFilter, TargetRef, TypedFilter, UnlessPayScaling,
+    EffectError, EffectKind, PlayerScope, QuantityExpr, QuantityRef, ResolvedAbility,
+    StaticCondition, StaticDefinition, TargetFilter, TargetRef, TypedFilter, UnlessPayScaling,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{EndEffectPermission, GameState, TransientContinuousEffectBindings};
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
+use crate::types::phase::Phase;
 use crate::types::player::PlayerId;
 use crate::types::statics::StaticMode;
 
@@ -794,24 +795,52 @@ fn bind_transient_effect(
             && modifications.iter().any(is_live_object_rule_effect)
         {
             // CR 608.2h + CR 611.2c: only the object set stays live. The player
-            // in "creatures and lands target opponent controls" (Exhaustion) is
-            // fixed as the effect is applied, and enforcement has no ability to
-            // read the target from. CR 608.2b: an illegal target names nobody,
-            // so there is no population to affect.
-            if filter::declared_player_refs(&affected)
-                .contains(&filter::DeclaredPlayerRef::TargetPlayer)
-            {
-                let Some(player) = filter::target_player_from_ability_or_root(state, Some(ability))
-                else {
+            // in "creatures and lands target opponent controls" (Exhaustion) or
+            // "creatures that player controls" (Pollen Lullaby's clash opponent)
+            // is fixed as the effect is applied, and enforcement has no ability
+            // to read them from. CR 608.2b: an illegal target names nobody, so
+            // there is no population to affect.
+            let mut players = Vec::new();
+            for player_ref in filter::declared_player_refs(&affected) {
+                let player = match player_ref {
+                    filter::DeclaredPlayerRef::TargetPlayer => {
+                        filter::target_player_from_ability_or_root(state, Some(ability))
+                    }
+                    filter::DeclaredPlayerRef::ChosenPlayer { index } => {
+                        ability.chosen_players.get(usize::from(index)).copied()
+                    }
+                    filter::DeclaredPlayerRef::Group(_) => continue,
+                };
+                let Some(player) = player else {
                     return;
                 };
-                if !filter::bind_declared_player_refs(
-                    &mut affected,
-                    &[(filter::DeclaredPlayerRef::TargetPlayer, player)],
-                ) {
-                    return;
-                }
+                players.push((player_ref, player));
             }
+            if !players.is_empty() && !filter::bind_declared_player_refs(&mut affected, &players) {
+                return;
+            }
+            // CR 502.3 + CR 611.2a: one player controls the whole population, so
+            // its members' controller's next untap step is that player's.
+            let named_player_deadline;
+            let duration = match (duration, &affected) {
+                (
+                    Duration::UntilNextStepOf {
+                        step: Phase::Untap,
+                        player: PlayerScope::RecipientController,
+                    },
+                    TargetFilter::Typed(TypedFilter {
+                        controller: Some(ControllerRef::SpecificPlayer { id }),
+                        ..
+                    }),
+                ) => {
+                    named_player_deadline = Duration::UntilNextStepOf {
+                        step: Phase::Untap,
+                        player: PlayerScope::SpecificPlayer { id: *id },
+                    };
+                    &named_player_deadline
+                }
+                _ => duration,
+            };
             // CR 611.2c: determine rule-changing and characteristic-changing
             // populations independently, even when one definition contains both.
             let (rules, characteristics): (Vec<_>, Vec<_>) = modifications

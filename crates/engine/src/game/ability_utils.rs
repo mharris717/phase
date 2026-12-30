@@ -16024,6 +16024,10 @@ fn resolve_chain_declared_player(
 ) -> ChainDeclaredPlayer {
     use super::filter::DeclaredPlayerRef;
     match player_ref {
+        // CR 608.2d: chosen as the chain resolves, so no declared slot holds the player.
+        DeclaredPlayerRef::ChosenPlayer { index } => ChainDeclaredPlayer::NotLocal {
+            carried: node.chosen_players.get(usize::from(index)).copied(),
+        },
         DeclaredPlayerRef::Group(group) => match declared_group_player_slot(chain, group) {
             Some(Some((declared_slot, player))) => ChainDeclaredPlayer::Local {
                 address: addresses
@@ -16180,7 +16184,8 @@ fn retarget_widened_player_filters(
                                     DeclaredPlayerRef::Group(_) => {
                                         super::players::is_alive(state, candidate)
                                     }
-                                    DeclaredPlayerRef::TargetPlayer => true,
+                                    DeclaredPlayerRef::TargetPlayer
+                                    | DeclaredPlayerRef::ChosenPlayer { .. } => true,
                                 };
                                 if usable && !candidates.contains(&candidate) {
                                     candidates.push(candidate);

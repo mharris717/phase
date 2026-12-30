@@ -698,9 +698,9 @@ impl PermissionSeam {
 /// `Controller` and `AnyTurn` are the two
 /// `oracle_nom::duration::step_deadline_scope` emits from Oracle text.
 /// `SpecificPlayer` names its player outright and so needs no keying; its only
-/// producer is `effects::force_attack::lower_target_scoped_duration`, whose
-/// callers install continuous effects and no permissions, so that arm is
-/// written for the shape rather than for a card. The rest are
+/// producers, `effects::force_attack::lower_target_scoped_duration` and
+/// `effects::effect::bind_transient_effect`, install continuous effects and no
+/// permissions, so that arm is written for the shape rather than for a card. The rest are
 /// target/recipient-relative, resolved where the effect is installed and never
 /// at a turn boundary.
 fn permission_scope_is_keyable(scope: &PlayerScope) -> bool {

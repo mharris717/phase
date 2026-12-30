@@ -4178,13 +4178,15 @@ pub(crate) fn reanchor_filter_to_holder(filter: &mut TargetFilter, holder: Playe
     complete
 }
 
-/// A player reference in a filter that names a declared player target of the
-/// enclosing ability chain: either a named declared group (`DeclaredPlayer`),
-/// or the unnamed first declared player target (`TargetPlayer` / `TargetOpponent`).
+/// A player reference in a filter that only the enclosing ability chain can
+/// resolve: a named declared group (`DeclaredPlayer`), the unnamed first declared
+/// player target (`TargetPlayer` / `TargetOpponent`), or a player chosen as the
+/// chain resolves (`ChosenPlayer`, CR 608.2d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeclaredPlayerRef {
     Group(crate::types::ability::ChosenGroupId),
     TargetPlayer,
+    ChosenPlayer { index: u8 },
 }
 
 /// Rewrites declared-player references to the concrete player a resolver names. The one
@@ -4201,6 +4203,7 @@ impl DeclaredGroupBinder<'_> {
             ControllerRef::TargetPlayer | ControllerRef::TargetOpponent => {
                 DeclaredPlayerRef::TargetPlayer
             }
+            ControllerRef::ChosenPlayer { index } => DeclaredPlayerRef::ChosenPlayer { index },
             _ => return,
         };
         if let Some(id) = (self.resolve.borrow_mut())(player_ref) {
@@ -4400,7 +4403,7 @@ fn rebind_declared_groups_with<T: Clone>(
 ) -> bool {
     let mut group_only = |player_ref: DeclaredPlayerRef| match player_ref {
         DeclaredPlayerRef::Group(group) => resolve(group),
-        DeclaredPlayerRef::TargetPlayer => None,
+        DeclaredPlayerRef::TargetPlayer | DeclaredPlayerRef::ChosenPlayer { .. } => None,
     };
     rebind_declared_player_refs_with(value, &mut group_only, walk)
 }
@@ -4469,7 +4472,7 @@ pub(crate) fn rebind_declared_groups_in_controller(
 ) {
     let mut group_only = |player_ref: DeclaredPlayerRef| match player_ref {
         DeclaredPlayerRef::Group(group) => resolve(group),
-        DeclaredPlayerRef::TargetPlayer => None,
+        DeclaredPlayerRef::TargetPlayer | DeclaredPlayerRef::ChosenPlayer { .. } => None,
     };
     DeclaredGroupBinder {
         resolve: std::cell::RefCell::new(&mut group_only),
@@ -4633,9 +4636,8 @@ pub(crate) fn bind_declared_groups(
     })
 }
 
-/// CR 115.7d + CR 608.2c: rewrite every declared-player reference (`DeclaredPlayer { group }`,
-/// `TargetPlayer`, `TargetOpponent`) in `filter` whose key `resolve` names to the concrete
-/// player. Shares the exact `rewrite_filter_props` + `declared_group_controller` traversal
+/// CR 115.7d + CR 608.2c: rewrite every declared-player reference (see
+/// [`DeclaredPlayerRef`]) in `filter` whose key `resolve` names to the concrete player. Shares the exact `rewrite_filter_props` + `declared_group_controller` traversal
 /// with [`rebind_declared_groups`].
 fn rebind_declared_player_refs(
     filter: &mut TargetFilter,
@@ -4654,9 +4656,9 @@ fn rebind_declared_player_refs(
     })
 }
 
-/// The distinct declared-player references (`DeclaredPlayer { group }`, `TargetPlayer`,
-/// `TargetOpponent`) that `filter` names, in first-seen order. Uses the same traversal
-/// authority as [`bind_declared_player_refs`], so detection and binding cannot disagree.
+/// The distinct declared-player references (see [`DeclaredPlayerRef`]) that `filter`
+/// names, in first-seen order. Uses the same traversal authority as
+/// [`bind_declared_player_refs`], so detection and binding cannot disagree.
 pub(crate) fn declared_player_refs(filter: &TargetFilter) -> Vec<DeclaredPlayerRef> {
     let mut refs = Vec::new();
     rebind_declared_player_refs(&mut filter.clone(), &mut |player_ref| {

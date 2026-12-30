@@ -8,6 +8,8 @@ use crate::types::player::PlayerId;
 pub(crate) struct ClashStep {
     pub progress: ResolutionProgress,
     pub result: Option<ClashResult>,
+    /// CR 701.30b: the opponent chosen for this clash, once there is one.
+    pub opponent: Option<PlayerId>,
 }
 
 /// CR 701.30: Clash with an opponent.
@@ -31,18 +33,9 @@ pub(crate) fn resolve(
 ) -> Result<ClashStep, EffectError> {
     let controller = ability.controller;
 
-    // CR 701.30b: "Choose an opponent. You and that opponent each clash." — a CHOICE, not
-    // a target (CR 115.10a), so the seat is judged by `player_exists_for_choice` and NOT
-    // by the targeting-only exclusions. `p.id != controller` stays: that is opponent
-    // SCOPE, not legality.
-    let candidates: Vec<PlayerId> = state
-        .players
-        .iter()
-        .filter(|p| {
-            p.id != controller && crate::game::players::player_exists_for_choice(state, p.id)
-        })
-        .map(|p| p.id)
-        .collect();
+    // CR 701.30b + CR 102.3: "Choose an opponent. You and that opponent each clash." — a
+    // CHOICE, not a target (CR 115.10a), and never a teammate.
+    let candidates = crate::game::players::choosable_opponents(state, controller);
 
     // CR 701.30b: With no opponents there is no legal clash opponent. The
     // effect does nothing; any result-gated rider remains unperformed.
@@ -50,6 +43,7 @@ pub(crate) fn resolve(
         return Ok(ClashStep {
             progress: ResolutionProgress::Complete,
             result: None,
+            opponent: None,
         });
     }
 
@@ -65,6 +59,7 @@ pub(crate) fn resolve(
         return Ok(ClashStep {
             progress: ResolutionProgress::Waiting,
             result: None,
+            opponent: None,
         });
     }
 
@@ -150,6 +145,7 @@ pub(crate) fn perform_clash(
     Ok(ClashStep {
         progress,
         result: Some(result),
+        opponent: Some(opponent),
     })
 }
 

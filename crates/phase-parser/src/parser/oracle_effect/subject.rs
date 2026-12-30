@@ -9333,6 +9333,16 @@ fn build_restriction_clause(
         // player's" names that player, so the untap step is theirs.
         let player = if filter_references_target_player(&affected) {
             PlayerScope::Target
+        } else if matches!(
+            &affected,
+            TargetFilter::Typed(TypedFilter {
+                controller: Some(ControllerRef::ChosenPlayer { .. }),
+                ..
+            })
+        ) {
+            // "creatures that player controls ... during the player's next untap
+            // step" (Pollen Lullaby): the player chosen earlier controls them all.
+            PlayerScope::RecipientController
         } else {
             PlayerScope::Controller
         };

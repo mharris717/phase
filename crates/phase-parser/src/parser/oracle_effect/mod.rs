@@ -56814,7 +56814,8 @@ fn parse_effect_chain_ir_with_damage_context_and_tracked_set(
 }
 
 /// CR 608.2c: count player choices in this clause's own sequential chain, so
-/// later clauses name the index after every choice already made.
+/// later clauses name the index after every choice already made. CR 701.30b: a
+/// clash chooses its opponent.
 fn clause_player_choice_count(clause: &ParsedEffectClause) -> u8 {
     std::iter::once(&clause.effect)
         .chain(
@@ -56829,7 +56830,7 @@ fn clause_player_choice_count(clause: &ParsedEffectClause) -> u8 {
                 Effect::Choose {
                     choice_type: ChoiceType::Player { .. } | ChoiceType::Opponent { .. },
                     ..
-                }
+                } | Effect::Clash
             )))
         })
 }
@@ -58347,14 +58348,37 @@ fn parse_effect_chain_ir_body(
             let else_inherits_parent = chain_has_prior_typed_referent(builder.clauses(), true);
             let saved_parent_target_available = ctx.parent_target_available;
             ctx.parent_target_available = saved_parent_target_available || else_inherits_parent;
+            // CR 608.2c: a player chosen before the paired conditional ("Clash with
+            // an opponent. If you win, ... Otherwise, that player ..." — Captivating
+            // Glance) is chosen for its alternative too; one chosen inside the
+            // conditional is not.
+            let conditional = builder
+                .clauses()
+                .iter()
+                .rposition(|c| c.condition.is_some() || c.opponent_may_scope.is_some())
+                .unwrap_or(builder.clauses().len());
+            let else_chosen_players = builder.clauses()[..conditional]
+                .iter()
+                .fold(already_chosen_players, |count, clause| {
+                    count.saturating_add(clause_player_choice_count(&clause.parsed))
+                });
+            let else_player_scope = chain_chosen_player_scope.clone().filter(|scope| {
+                matches!(scope, ControllerRef::ChosenPlayer { index } if *index < else_chosen_players)
+            });
             let mut else_def = {
-                let ir = parse_effect_chain_ir_with_damage_context(
-                    else_text,
-                    kind,
-                    ctx,
-                    0,
-                    Some(damage_context),
-                );
+                let parse_else = |ctx: &mut ParseContext| {
+                    parse_effect_chain_ir_with_damage_context(
+                        else_text,
+                        kind,
+                        ctx,
+                        else_chosen_players,
+                        Some(damage_context),
+                    )
+                };
+                let ir = match else_player_scope {
+                    Some(scope) => ctx.with_player_scope(scope, parse_else),
+                    None => parse_else(ctx),
+                };
                 lower_effect_chain_ir(&ir)
             };
             ctx.parent_target_available = saved_parent_target_available;
@@ -62419,6 +62443,14 @@ fn parse_effect_chain_ir_body(
         let (clause, repeat_for) = lower_copy_each_tracked_spell(&text_no_qty, clause, repeat_for);
         let head_window = ctx.head_window.take_window();
 
+        // CR 701.30b + CR 608.2c: after "clash with an opponent", "that player"
+        // is the opponent chosen for the clash.
+        if matches!(clause.effect, Effect::Clash) {
+            ctx.relative_player_scope = Some(ControllerRef::ChosenPlayer {
+                index: ctx.chosen_player_count,
+            });
+        }
+
         // CR 608.2c: advance once per finalized chunk, including player choices
         // nested in its own sub-ability chain. Speculative parses only read it.
         ctx.chosen_player_count = ctx
@@ -65023,6 +65055,13 @@ fn parse_effect_chain_ir_body(
         chain_pending_card_name_characteristic = chunk_ctx.pending_card_name_characteristic.clone();
         if let Some(scope @ ControllerRef::ChosenPlayer { .. }) = &chunk_ctx.relative_player_scope {
             chain_chosen_player_scope = Some(scope.clone());
+        }
+        // CR 608.2c: a player targeted along with or after that choice is the
+        // nearer antecedent
+        // ("Clash with an opponent. If you win, target player discards two cards.
+        // Otherwise, that player discards a card." — Pulling Teeth).
+        if chain_chosen_player_scope.is_some() && clause_declares_player_target(&chunk.text) {
+            chain_chosen_player_scope = None;
         }
         // CR 601.2c + CR 608.2c: Carry the declared target-slot registry forward.
         // The declaration chunk ("Choose target X and target Y") pushed both
