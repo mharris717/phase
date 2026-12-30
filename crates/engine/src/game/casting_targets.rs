@@ -549,7 +549,37 @@ pub(crate) fn handle_choose_target(
             })
         }
         TargetSelectionAdvance::Complete(selected_slots) => {
-            complete_cast_target_selection(state, pending, &selected_slots, events)
+            let controller = pending.ability.controller;
+            let announcer =
+                prompt_actor_for_selection(&target_slots, selection.current_slot, controller);
+            if announcer == controller || pending.activation_ability_index.is_some() {
+                return complete_cast_target_selection(state, pending, &selected_slots, events);
+            }
+            // CR 601.2e + CR 601.2h + CR 734.1: another player's choice can leave
+            // a spell that can't be cast, such as a total its caster can't pay
+            // (Volcanic Offering aimed at Icefall Regent). That player can neither
+            // withdraw the spell nor pay for it, so the cast is reversed instead
+            // of the choice refused. The failed attempt runs on a copy: the mana
+            // sources it tapped for the caster stay untapped.
+            let mut trial = state.clone();
+            let mut trial_events = events.clone();
+            match complete_cast_target_selection(
+                &mut trial,
+                pending.clone(),
+                &selected_slots,
+                &mut trial_events,
+            ) {
+                Ok(waiting_for) => {
+                    *state = trial;
+                    *events = trial_events;
+                    Ok(waiting_for)
+                }
+                Err(EngineError::ActionNotAllowed(_)) => Err(EngineError::SpellCastReversed {
+                    player: controller,
+                    pending: Box::new(pending),
+                }),
+                Err(error) => Err(error),
+            }
         }
     }
 }

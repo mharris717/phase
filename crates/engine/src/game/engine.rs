@@ -17273,6 +17273,15 @@ fn dispatch_remaining_action(
             },
             GameAction::CancelCast,
         ) => engine_casting::cancel_pending_cast(state, *player, pending_cast, &mut events)?,
+        // Phase's withdrawal policy (`allows_cancel_cast`): an opponent who only
+        // announces a target (CR 601.2c) may not take the play back.
+        (prompt @ WaitingFor::TargetSelection { .. }, GameAction::CancelCast)
+            if prompt.is_target_choice_for_another_player() =>
+        {
+            return Err(EngineError::ActionNotAllowed(
+                "Only the player casting or activating may cancel".to_string(),
+            ));
+        }
         (
             WaitingFor::TargetSelection {
                 player,

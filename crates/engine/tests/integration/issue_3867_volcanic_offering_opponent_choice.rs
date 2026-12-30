@@ -19,13 +19,14 @@
 //!   3. End-to-end: both opponent nonbasic lands are destroyed and both opponent
 //!      creatures take 7 damage.
 
+use engine::ai_support::legal_actions;
 use engine::game::engine::EngineError;
 use engine::game::scenario::{GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::card_type::CoreType;
-use engine::types::game_state::{CastPaymentMode, WaitingFor};
+use engine::types::game_state::{CastPaymentMode, GameState, WaitingFor};
 use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
@@ -762,4 +763,128 @@ fn a_conceding_announced_land_rebuilds_the_prompt_to_the_controllers_slot() {
         runner.state().waiting_for,
         WaitingFor::GameOver { .. }
     ));
+}
+
+/// The opponent announces one target of Volcanic Offering (CR 601.2c), but the
+/// cast stays its controller's. Phase lets only the controller withdraw it.
+#[test]
+fn only_the_caster_may_cancel_while_targets_are_chosen() {
+    let (scenario, [spell, land_a, land_b, ..]) = build_scenario();
+    let mut runner = scenario.build();
+    let spell_card = runner.state().objects[&spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: spell,
+            card_id: spell_card,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("casting the free instant must succeed");
+    let may_cancel = |state: &GameState| legal_actions(state).contains(&GameAction::CancelCast);
+
+    assert_eq!(current_announcer(&runner.state().waiting_for), P0);
+    assert!(may_cancel(runner.state()));
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(land_a)),
+        })
+        .expect("controller announces land A");
+
+    assert_eq!(current_announcer(&runner.state().waiting_for), P1);
+    assert!(!may_cancel(runner.state()));
+    assert!(matches!(
+        runner.act(GameAction::CancelCast),
+        Err(EngineError::ActionNotAllowed(_))
+    ));
+    assert_eq!(
+        current_announcer(&runner.state().waiting_for),
+        P1,
+        "the refused cancel leaves the prompt open"
+    );
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(land_b)),
+        })
+        .expect("opponent announces land B");
+
+    assert_eq!(current_announcer(&runner.state().waiting_for), P0);
+    assert!(may_cancel(runner.state()));
+    runner
+        .act(GameAction::CancelCast)
+        .expect("the caster withdraws the spell");
+    assert!(matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P0 }
+    ));
+    assert_eq!(runner.state().objects[&spell].zone, Zone::Hand);
+}
+
+const ICEFALL_REGENT: &str = "Flying\nWhen this creature enters, tap target creature an opponent \
+     controls. That creature doesn't untap during its controller's untap step for as long as you \
+     control this creature.\nSpells your opponents cast that target this creature cost {2} more \
+     to cast.";
+
+/// CR 601.2h + CR 734.1: Icefall Regent makes Volcanic Offering cost {2} more
+/// once it is a target. When P0 has only five Mountains, P1's forced last
+/// choice settles a total P0 can't pay: the cast is reversed, instead of P1 being
+/// asked again without a legal answer. With seven the same choice goes
+/// through.
+#[test]
+fn an_unpayable_opponent_choice_reverses_the_cast() {
+    for (mana, cast) in [(5, false), (7, true)] {
+        let mut scenario = GameScenario::new_n_player(2, 7);
+        scenario.at_phase(Phase::PreCombatMain);
+        let land = nonbasic_land(&mut scenario, P1, "Opponent Land");
+        let regent = scenario
+            .add_creature_from_oracle(P1, "Icefall Regent", 4, 3, ICEFALL_REGENT)
+            .id();
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Volcanic Offering", true, VOLCANIC_OFFERING)
+            .with_mana_cost(ManaCost::generic(5))
+            .id();
+        let mountains: Vec<_> = (0..mana)
+            .map(|_| scenario.add_basic_land(P0, ManaColor::Red))
+            .collect();
+        let mut runner = scenario.build();
+        let card_id = runner.state().objects[&spell].card_id;
+        runner
+            .act(GameAction::CastSpell {
+                object_id: spell,
+                card_id,
+                targets: vec![],
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("the printed cost is payable");
+        for (announcer, target) in [(P0, land), (P1, land), (P0, regent), (P1, regent)] {
+            assert_eq!(current_announcer(&runner.state().waiting_for), announcer);
+            let choice = GameAction::ChooseTarget {
+                target: Some(TargetRef::Object(target)),
+            };
+            assert!(legal_actions(runner.state()).contains(&choice), "{mana}");
+            runner.act(choice).expect("the only target is accepted");
+        }
+        assert!(
+            matches!(
+                runner.state().waiting_for,
+                WaitingFor::Priority { player: P0 }
+            ),
+            "{mana}: {:?}",
+            runner.state().waiting_for
+        );
+        assert_eq!(runner.state().stack.len(), usize::from(cast), "{mana}");
+        assert_eq!(
+            runner.state().objects[&spell].zone == Zone::Hand,
+            !cast,
+            "{mana}"
+        );
+        assert_eq!(
+            mountains
+                .iter()
+                .filter(|id| runner.state().objects[id].tapped)
+                .count(),
+            if cast { mana } else { 0 },
+            "{mana}: a reversed cast leaves the lands untapped"
+        );
+        assert_eq!(runner.state().players[0].mana_pool.total(), 0, "{mana}");
+    }
 }

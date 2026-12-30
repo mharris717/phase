@@ -36529,6 +36529,8 @@ impl WaitingFor {
     /// `has_pending_cast`: a cast can be pending at a mandatory choice without
     /// granting a cancellation action. Keyword activations and turn-face-up
     /// announcements (CR 107.3d + CR 702.37e) have no `PendingCast` at all.
+    /// A player who only announces a target "of an opponent's choice" has no
+    /// play of their own to withdraw (see `is_target_choice_for_another_player`).
     pub fn allows_cancel_cast(&self, external_pending: Option<&PendingCast>) -> bool {
         // Phase's withdrawal policy: a nested mana-ability withdrawal concerns
         // the inner prompt and resumes the enclosing payment, so the enclosing
@@ -36549,6 +36551,9 @@ impl WaitingFor {
             .is_some_and(|pending| pending.activation_cost_committed)
             || external_pending.is_some_and(|pending| pending.activation_cost_committed)
         {
+            return false;
+        }
+        if self.is_target_choice_for_another_player() {
             return false;
         }
         (self.has_pending_cast() && !matches!(self, WaitingFor::ManaSourceSelection { .. }))
@@ -36576,6 +36581,21 @@ impl WaitingFor {
                             | CollectEvidenceResume::Effect { .. }
                     )
             )
+    }
+
+    /// CR 115.1 + CR 601.2c: Whether this prompt asks a player to choose a target
+    /// for a spell or ability somebody else is casting or activating ("target
+    /// creature of an opponent's choice"). That player makes the one choice; the
+    /// play stays its controller's.
+    pub(crate) fn is_target_choice_for_another_player(&self) -> bool {
+        matches!(
+            self,
+            WaitingFor::TargetSelection {
+                player,
+                pending_cast,
+                ..
+            } if *player != pending_cast.ability.controller
+        )
     }
 
     /// CR 601.2 + CR 602.2b: Whether this prompt asks a player how to make a
@@ -87267,6 +87287,14 @@ Go for the Goal! — {3}, {T}: Until end of turn, target creature gains \"Whenev
         };
         assert!(target_selection(false).allows_cancel_cast(None));
         assert!(!target_selection(true).allows_cancel_cast(None));
+        let mut opponent_choice = target_selection(false);
+        if let WaitingFor::TargetSelection { player, .. } = &mut opponent_choice {
+            *player = PlayerId(1);
+        }
+        assert!(
+            !opponent_choice.allows_cancel_cast(None),
+            "an opponent choosing one target can't withdraw the play"
+        );
 
         let mana_payment = WaitingFor::ManaPayment {
             player: PlayerId(0),
