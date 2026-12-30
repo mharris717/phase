@@ -40921,6 +40921,13 @@ declare_game_state! {
     #[serde(default)]
     pub exile_links: Vec<ExileLink>,
 
+    /// CR 610.3: links whose "until" duration has ended and whose return is
+    /// still to be made: a departure ended it under another player's prompt
+    /// (CR 800.4a), or an earlier return of the same pass stopped on a question.
+    /// `check_exile_returns` makes these at the next priority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed_exile_returns: Vec<ExileLink>,
+
     /// CR 702.xxx: Paradigm (Strixhaven) — first-resolution gate.
     ///
     /// Each entry records the `(player, card_name)` pair for which Paradigm
@@ -54747,6 +54754,7 @@ impl GameState {
             pending_trigger_order: None,
             consumed_before_priority_trigger_events: Vec::new(),
             exile_links: Vec::new(),
+            owed_exile_returns: Vec::new(),
             paradigm_primed: Vec::new(),
             delayed_triggers: Vec::new(),
             tracked_object_sets: im::HashMap::new(),
@@ -60015,6 +60023,7 @@ impl GameState {
             // PRE-EXISTING RAW PIN LIMITATIONS — outside the named issue rows:
             // hideaway source incarnations and cached LKI attachment pins remain raw.
             exile_links: _,
+            owed_exile_returns: _,
             lki_cache: _,
             // A stack-resolution session fences each entry with a copy of its ids, its
             // provenance and its target pins (CR 601.2c + CR 603.7c); the fences are
@@ -61233,6 +61242,7 @@ fn _gamestate_partition_is_total(s: &GameState) {
         pending_trigger_order: _,
         consumed_before_priority_trigger_events: _,
         exile_links: _,
+        owed_exile_returns: _,
         paradigm_primed: _,
         delayed_triggers: _,
         tracked_object_sets: _,
@@ -62019,6 +62029,7 @@ impl PartialEq for GameState {
             && self.deferred_triggers == other.deferred_triggers
             && self.pending_trigger_order == other.pending_trigger_order
             && self.exile_links == other.exile_links
+            && self.owed_exile_returns == other.owed_exile_returns
             && self.paradigm_primed == other.paradigm_primed
             && self.delayed_triggers == other.delayed_triggers
             && self.epic_effects == other.epic_effects

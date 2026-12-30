@@ -14,6 +14,7 @@
 #![allow(clippy::large_unopt_stack_frames)]
 
 mod copied_card_data_replay;
+mod departure_ends_until_exile;
 mod empty_declaration_settlement;
 mod fizzle_resolution_outcome;
 pub mod support;

@@ -26018,6 +26018,51 @@ fn duration_events_after_trigger(
         .collect()
 }
 
+/// CR 610.3: the exile links whose "until" duration one of `events` ended.
+pub(super) fn exile_links_ended_by(
+    state: &GameState,
+    events: &[GameEvent],
+) -> Vec<crate::types::game_state::ExileLink> {
+    let mut ended: Vec<crate::types::game_state::ExileLink> = Vec::new();
+    for event in events.iter() {
+        match event {
+            GameEvent::ZoneChanged {
+                object_id,
+                from: Some(Zone::Battlefield),
+                ..
+            } => {
+                // Find exile links where this object was the source and the exile
+                // effect specified an automatic return when that source leaves.
+                for link in &state.exile_links {
+                    if link.source_id == *object_id
+                        && matches!(
+                            &link.kind,
+                            crate::types::game_state::ExileLinkKind::UntilSourceLeaves { .. }
+                        )
+                    {
+                        ended.push(link.clone());
+                    }
+                }
+            }
+            GameEvent::MonarchChanged { player_id } => {
+                for link in &state.exile_links {
+                    if let crate::types::game_state::ExileLinkKind::UntilOpponentBecomesMonarch {
+                        controller,
+                        ..
+                    } = &link.kind
+                    {
+                        if super::players::is_opponent(state, *controller, *player_id) {
+                            ended.push(link.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ended
+}
+
 /// CR 610.3 + CR 610.3a + CR 610.3b: latch specified "until" events onto held
 /// activated and triggered abilities, then return linked exiled cards whose
 /// duration ended. Each duration-bearing holder's trigger event is located
@@ -26166,40 +26211,15 @@ pub(super) fn check_exile_returns(state: &mut GameState, events: &mut Vec<GameEv
         }
     }
 
-    for event in events.iter() {
-        match event {
-            GameEvent::ZoneChanged {
-                object_id,
-                from: Some(Zone::Battlefield),
-                ..
-            } => {
-                // Find exile links where this object was the source and the exile
-                // effect specified an automatic return when that source leaves.
-                for link in &state.exile_links {
-                    if link.source_id == *object_id
-                        && matches!(
-                            &link.kind,
-                            crate::types::game_state::ExileLinkKind::UntilSourceLeaves { .. }
-                        )
-                    {
-                        to_return.push(link.clone());
-                    }
-                }
+    to_return.extend(exile_links_ended_by(state, events));
+
+    // CR 610.3 + CR 800.4a: what a departure ended while another player was
+    // answering a prompt is performed once someone has priority again.
+    if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+        for link in std::mem::take(&mut state.owed_exile_returns) {
+            if state.exile_links.contains(&link) {
+                to_return.push(link);
             }
-            GameEvent::MonarchChanged { player_id } => {
-                for link in &state.exile_links {
-                    if let crate::types::game_state::ExileLinkKind::UntilOpponentBecomesMonarch {
-                        controller,
-                        ..
-                    } = &link.kind
-                    {
-                        if super::players::is_opponent(state, *controller, *player_id) {
-                            to_return.push(link.clone());
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -26273,7 +26293,8 @@ pub(super) fn check_exile_returns(state: &mut GameState, events: &mut Vec<GameEv
         !returned_all.contains(&link.exiled_id) || returning_ids.contains(&link.exiled_id)
     });
 
-    for (return_zone, ids) in groups {
+    let mut groups = groups.into_iter();
+    while let Some((return_zone, ids)) = groups.next() {
         let reqs: Vec<_> = ids
             .iter()
             .map(|&id| super::zone_pipeline::ZoneMoveRequest::effect(id, return_zone, id))
@@ -26290,11 +26311,19 @@ pub(super) fn check_exile_returns(state: &mut GameState, events: &mut Vec<GameEv
             super::zone_pipeline::BatchMoveResult::NeedsChoice
         ) {
             // CR 616.1 / CR 303.4f: this group paused; its tail + cleanup are
-            // parked and drained on resume. Stop processing further groups so a
-            // later group's moves do not run over the parked prompt; the spent
-            // links of any unprocessed group remain in `exile_links` until their
-            // (now-gone) source re-checks — acceptable, as multi-destination
-            // returns from one source-leaves event do not occur in the pool.
+            // parked and drained on resume. A later group's moves must not run
+            // over the parked prompt, and the events that ended its duration
+            // will not be seen again, so it is owed to the next priority
+            // (CR 610.3).
+            let unprocessed: std::collections::HashSet<ObjectId> =
+                groups.flat_map(|(_, ids)| ids).collect();
+            for link in to_return {
+                if unprocessed.contains(&link.exiled_id)
+                    && !state.owed_exile_returns.contains(&link)
+                {
+                    state.owed_exile_returns.push(link);
+                }
+            }
             return;
         }
     }

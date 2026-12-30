@@ -2271,6 +2271,34 @@ pub(crate) fn eliminate_players(
             }
         }
 
+        // CR 610.3 + CR 800.4a: the departure can have ended an "until" exile (the
+        // source left, or the monarchy passed on, CR 726.4). A concession with
+        // nothing else owed has no later pass that reads these events. At priority
+        // the cards return here, and what they trigger joins the departure's own
+        // batch (CR 603.3b). Under another player's prompt they are recorded for
+        // the next priority.
+        if departure_triggers == DepartureTriggers::CollectedByDeparture
+            && resume == DepartureResume::Settled
+            && game_over_winner.is_none()
+        {
+            if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+                let returns_from = events.len();
+                super::engine::check_exile_returns(state, events);
+                super::triggers::collect_unclaimed_triggers_into_deferred(
+                    state,
+                    events,
+                    returns_from,
+                    None,
+                );
+            } else {
+                for link in super::engine::exile_links_ended_by(state, events) {
+                    if !state.owed_exile_returns.contains(&link) {
+                        state.owed_exile_returns.push(link);
+                    }
+                }
+            }
+        }
+
         // CR 603.3b + CR 117.5: dispatch a non-convergence-owned queue once,
         // after late reconciliation; a resumed resolution's caller first owes
         // its final part and state-based actions, then places the whole queue.
