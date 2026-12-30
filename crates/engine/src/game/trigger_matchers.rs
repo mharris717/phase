@@ -16,7 +16,7 @@ use crate::types::events::{
 use crate::types::game_state::{DamageRecord, GameState, TriggerSourceContext};
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::player::PlayerId;
-use crate::types::statics::TriggerCause;
+use crate::types::statics::{CrewAction, TriggerCause};
 use crate::types::triggers::{
     AbilityLifecyclePoint, CausedAbilitySource, ControlChangeSide, ExploredCard, PlaneswalkRole,
     TriggerMode,
@@ -1519,6 +1519,7 @@ fn count_matching_trigger_event_subjects(
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         // No printed flip card has a trigger that fires on flipping (a design
@@ -7335,8 +7336,8 @@ pub(super) fn match_saddled(
     matches!(event, GameEvent::Saddled { mount_id, .. } if *mount_id == Some(source_id))
 }
 
-/// CR 702.122: Actor-side crew trigger — fires when any creature in the crew
-/// ability's tapped-cost list matches the trigger's `valid_card` filter.
+/// CR 702.122b + CR 603.2c: Actor-side crew trigger — fires once for each
+/// creature paying a crew cost that matches the trigger's `valid_card` filter.
 /// For self-only triggers (Gearshift Ace: "Whenever ~ crews a Vehicle"), the
 /// filter is `SelfRef` and reduces to a source_id membership check. For
 /// compound-subject triggers (Tiana: "Tiana or another legendary creature
@@ -7348,10 +7349,20 @@ pub(super) fn match_crews(
     source_context: &TriggerSourceContext,
     state: &GameState,
 ) -> bool {
-    let GameEvent::VehicleCrewed { creatures, .. } = event else {
+    let GameEvent::KeywordActionCostPaid {
+        action: CrewAction::Crew,
+        creature_id,
+        ..
+    } = event
+    else {
         return false;
     };
-    match_actor_against_filter(creatures, trigger, source_context, state)
+    match_actor_against_filter(
+        std::slice::from_ref(creature_id),
+        trigger,
+        source_context,
+        state,
+    )
 }
 
 /// CR 702.171c: Actor-side saddle trigger — analogous to `match_crews`.
@@ -7361,10 +7372,20 @@ pub(super) fn match_saddles(
     source_context: &TriggerSourceContext,
     state: &GameState,
 ) -> bool {
-    let GameEvent::Saddled { creatures, .. } = event else {
+    let GameEvent::KeywordActionCostPaid {
+        action: CrewAction::Saddle,
+        creature_id,
+        ..
+    } = event
+    else {
         return false;
     };
-    match_actor_against_filter(creatures, trigger, source_context, state)
+    match_actor_against_filter(
+        std::slice::from_ref(creature_id),
+        trigger,
+        source_context,
+        state,
+    )
 }
 
 /// CR 702.122 + CR 702.171c: Compound actor-side trigger — fires on either
@@ -19756,6 +19777,14 @@ mod tests {
         id
     }
 
+    fn crew_payment(creature_id: ObjectId) -> GameEvent {
+        GameEvent::KeywordActionCostPaid {
+            action: CrewAction::Crew,
+            source: ObjectIncarnationRef::of(ObjectId(999), 1),
+            creature_id,
+        }
+    }
+
     #[test]
     fn match_crews_fires_on_self_actor() {
         // Gearshift Ace shape: "Whenever ~ crews a Vehicle". valid_card = SelfRef.
@@ -19764,11 +19793,7 @@ mod tests {
         let mut trigger = make_trigger(TriggerMode::Crews);
         trigger.valid_card = Some(TargetFilter::SelfRef);
 
-        let event = GameEvent::VehicleCrewed {
-            vehicle_id: Some(ObjectId(999)),
-            source: Some(ObjectIncarnationRef::of(ObjectId(999), 1)),
-            creatures: vec![ace],
-        };
+        let event = crew_payment(ace);
         assert!(match_crews(
             &event,
             &trigger,
@@ -19805,11 +19830,7 @@ mod tests {
             ],
         });
 
-        let event = GameEvent::VehicleCrewed {
-            vehicle_id: Some(ObjectId(999)),
-            source: Some(ObjectIncarnationRef::of(ObjectId(999), 1)),
-            creatures: vec![other_legendary],
-        };
+        let event = crew_payment(other_legendary);
         // source_id = tiana (trigger owner); actor = other_legendary (not source).
         // Must fire via the Typed Legendary branch.
         assert!(match_crews(
@@ -19845,11 +19866,7 @@ mod tests {
             ],
         });
 
-        let event = GameEvent::VehicleCrewed {
-            vehicle_id: Some(ObjectId(999)),
-            source: Some(ObjectIncarnationRef::of(ObjectId(999), 1)),
-            creatures: vec![bear],
-        };
+        let event = crew_payment(bear);
         assert!(!match_crews(
             &event,
             &trigger,
@@ -19872,6 +19889,15 @@ mod tests {
         let recipient = test_trigger_source_context(&state, source);
         let crewed = make_trigger(TriggerMode::Crewed);
         let saddled = make_trigger(TriggerMode::Saddled);
+        // CR 702.122b + CR 702.171c: actor-side triggers read the payment.
+        for action in [CrewAction::Crew, CrewAction::Saddle] {
+            let paid = GameEvent::KeywordActionCostPaid {
+                action,
+                source: ObjectIncarnationRef::of(source, 1),
+                creature_id: vaulter,
+            };
+            assert!(match_saddles_or_crews(&paid, &trigger, &actor, &state));
+        }
         // CR 702.122e + CR 702.171b: only a present recipient gets its own trigger.
         for id in [Some(source), None] {
             let crew = GameEvent::VehicleCrewed {
@@ -19884,8 +19910,8 @@ mod tests {
                 source: Some(ObjectIncarnationRef::of(source, 1)),
                 creatures: vec![vaulter],
             };
-            assert!(match_saddles_or_crews(&crew, &trigger, &actor, &state));
-            assert!(match_saddles_or_crews(&saddle, &trigger, &actor, &state));
+            assert!(!match_saddles_or_crews(&crew, &trigger, &actor, &state));
+            assert!(!match_saddles_or_crews(&saddle, &trigger, &actor, &state));
             assert_eq!(
                 match_vehicle_crewed(&crew, &crewed, &recipient, &state),
                 id.is_some()
@@ -20949,11 +20975,7 @@ mod tests {
         let trigger = make_trigger(TriggerMode::Crews); // valid_card defaults to None
         let source = ObjectId(42);
 
-        let event = GameEvent::VehicleCrewed {
-            vehicle_id: Some(ObjectId(999)),
-            source: Some(ObjectIncarnationRef::of(ObjectId(999), 1)),
-            creatures: vec![source],
-        };
+        let event = crew_payment(source);
         assert!(match_crews(
             &event,
             &trigger,
@@ -20961,11 +20983,7 @@ mod tests {
             &state
         ));
 
-        let wrong_event = GameEvent::VehicleCrewed {
-            vehicle_id: Some(ObjectId(999)),
-            source: Some(ObjectIncarnationRef::of(ObjectId(999), 1)),
-            creatures: vec![ObjectId(7)],
-        };
+        let wrong_event = crew_payment(ObjectId(7));
         assert!(!match_crews(
             &wrong_event,
             &trigger,

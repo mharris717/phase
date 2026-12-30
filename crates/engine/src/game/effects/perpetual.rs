@@ -27,7 +27,9 @@ pub(in crate::game) fn parent_object_from_trigger_event(
 ) -> Option<crate::types::identifiers::ObjectId> {
     match event? {
         GameEvent::Stationed { creature_id, .. } => Some(*creature_id),
-        event @ (GameEvent::VehicleCrewed { .. } | GameEvent::Saddled { .. }) => {
+        event @ (GameEvent::VehicleCrewed { .. }
+        | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }) => {
             event.crew_or_saddle_source().map(|source| source.object_id)
         }
         // CR 608.2k: "it" on a SpellCast trigger is the cast spell

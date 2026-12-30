@@ -689,7 +689,8 @@ pub(crate) fn keys_from_event(event: &GameEvent, state: &GameState) -> Keys {
         GameEvent::BecomesTarget { .. } => push(TriggerEventKey::BecomesTarget),
         GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
-        | GameEvent::Saddled { .. } => {}
+        | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. } => {}
         GameEvent::ReplacementApplied { .. } => {}
         GameEvent::Transformed { .. }
         | GameEvent::TurnedFaceUp { .. }

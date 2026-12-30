@@ -1758,7 +1758,9 @@ fn resolve_event_referent_for(
         TargetFilter::ParentTarget | TargetFilter::TriggeringSource
     ) && matches!(
         event,
-        GameEvent::VehicleCrewed { .. } | GameEvent::Saddled { .. }
+        GameEvent::VehicleCrewed { .. }
+            | GameEvent::Saddled { .. }
+            | GameEvent::KeywordActionCostPaid { .. }
     ) && event.crew_or_saddle_recipient(state).is_none()
     {
         return EventReferentBinding::Unfindable;
@@ -3594,6 +3596,16 @@ pub(crate) fn resolve_event_context_target_for_event_or_state(
                         .is_current(state)
                         .then_some(TargetRef::Object(returns.reference.object_id));
                 }
+                // CR 608.2k: "that Vehicle" / "that Mount", never the
+                // source's attached host.
+                if matches!(
+                    event,
+                    GameEvent::VehicleCrewed { .. }
+                        | GameEvent::Saddled { .. }
+                        | GameEvent::KeywordActionCostPaid { .. }
+                ) {
+                    return event.crew_or_saddle_recipient(state).map(TargetRef::Object);
+                }
                 if let Some(obj_id) = extract_source_from_event(event) {
                     return Some(TargetRef::Object(obj_id));
                 }
@@ -3676,7 +3688,9 @@ pub(crate) fn resolve_event_context_target_for_event_or_state(
                     }
                     // CR 608.2k: "that Vehicle" or "that Mount" names only the
                     // permanent the creature crewed or saddled.
-                    GameEvent::VehicleCrewed { .. } | GameEvent::Saddled { .. } => {
+                    GameEvent::VehicleCrewed { .. }
+                    | GameEvent::Saddled { .. }
+                    | GameEvent::KeywordActionCostPaid { .. } => {
                         return event.crew_or_saddle_recipient(state).map(TargetRef::Object);
                     }
                     // CR 603.2 + CR 608.2c: "that [creature/permanent]" on a zone-change
@@ -4604,6 +4618,7 @@ pub(crate) fn extract_target_object_from_event(
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Flipped { .. }

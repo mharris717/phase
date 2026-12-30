@@ -14298,6 +14298,7 @@ fn as_enters_roller(roll: &GameEvent) -> Option<ObjectId> {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Flipped { .. }
@@ -16521,7 +16522,9 @@ pub(crate) fn seed_event_context_parent_targets(
             (Some(*object_id), Some(pin))
         }
         GameEvent::Stationed { creature_id, .. } => (Some(*creature_id), None),
-        GameEvent::VehicleCrewed { .. } | GameEvent::Saddled { .. } => {
+        GameEvent::VehicleCrewed { .. }
+        | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. } => {
             // CR 400.7 + CR 608.2k: clear implicit self even while the original
             // permanent is absent. Resolution fallback may see it phased back in.
             let Some(id) = event.crew_or_saddle_recipient(state) else {

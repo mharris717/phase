@@ -532,6 +532,7 @@ mod crafty_cutpurse_independent_redirect;
 mod craterhoof_behemoth_dynamic_pump_2875;
 mod created_token_counter_sequence;
 mod creature_type_choice_suggestions;
+mod crew_saddle_payer_triggers;
 mod crime_tracking;
 mod crippling_fear_chosen_type_exclusion;
 mod cross_line_instead_override_branch;

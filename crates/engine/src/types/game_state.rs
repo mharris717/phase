@@ -28371,6 +28371,8 @@ impl GameState {
                 | GameEvent::ManaRecolored { .. }
                 | GameEvent::PermanentTapped { .. }
                 | GameEvent::CreatureExerted { .. }
+                // Its source pin is mandatory, so no evidence can be missing.
+                | GameEvent::KeywordActionCostPaid { .. }
                 | GameEvent::CreatureEnlisted { .. }
                 | GameEvent::ArmyAmassed { .. }
                 | GameEvent::Explored { .. }
@@ -57787,7 +57789,10 @@ impl GameState {
                     attacker_incarnation: Some(incarnation),
                 } => f(*attacker, incarnation),
                 GameEvent::VehicleCrewed { source: Some(pin), .. }
-                | GameEvent::Saddled { source: Some(pin), .. } => f(pin.object_id, &mut pin.incarnation),
+                | GameEvent::Saddled { source: Some(pin), .. }
+                | GameEvent::KeywordActionCostPaid { source: pin, .. } => {
+                    f(pin.object_id, &mut pin.incarnation)
+                }
                 // Exhaustive on purpose: a new event that names an incarnation must
                 // decide here whether loop normalization renumbers it.
                 GameEvent::PermanentTapped {
@@ -58283,6 +58288,7 @@ impl GameState {
                 | GameEvent::VehicleCrewed { .. }
                 | GameEvent::Stationed { .. }
                 | GameEvent::Saddled { .. }
+                | GameEvent::KeywordActionCostPaid { .. }
                 | GameEvent::ReplacementApplied { .. }
                 | GameEvent::Transformed { .. }
                 | GameEvent::Flipped { .. }
@@ -58474,6 +58480,7 @@ impl GameState {
                 | GameEvent::VehicleCrewed { .. }
                 | GameEvent::Stationed { .. }
                 | GameEvent::Saddled { .. }
+                | GameEvent::KeywordActionCostPaid { .. }
                 | GameEvent::ReplacementApplied { .. }
                 | GameEvent::Transformed { .. }
                 | GameEvent::Flipped { .. }

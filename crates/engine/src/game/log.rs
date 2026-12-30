@@ -715,6 +715,7 @@ fn importance(event: &GameEvent) -> LogImportance {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::CreatureSuspected { .. }
         | GameEvent::CreatureNoLongerSuspected { .. }
         | GameEvent::Detained { .. }
@@ -888,6 +889,7 @@ fn tone(event: &GameEvent) -> LogTone {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Melded { .. }
@@ -1464,6 +1466,7 @@ fn categorize(event: &GameEvent) -> LogCategory {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         // CR 702.140c + CR 731.2: a mutating creature spell merged with a permanent.
         | GameEvent::Mutated { .. }
         // Unstable Host/Augment: a card with augment combined with a Host creature.
@@ -2806,7 +2809,8 @@ fn format_segments_inner(
         GameEvent::VehicleCrewed {
             vehicle_id: None, ..
         }
-        | GameEvent::Saddled { mount_id: None, .. } => vec![],
+        | GameEvent::Saddled { mount_id: None, .. }
+        | GameEvent::KeywordActionCostPaid { .. } => vec![],
         GameEvent::VehicleCrewed {
             vehicle_id: Some(vehicle_id),
             creatures,

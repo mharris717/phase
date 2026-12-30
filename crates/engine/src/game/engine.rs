@@ -44,7 +44,7 @@ use crate::types::resolved_commands::{
     ResolvedInformationAudience, ResolvedInformationEdit, ResolvedInformationLifetime,
     ResolvedOncePerTurnPermission, ResolvedRulesCommand,
 };
-use crate::types::statics::CastFrequency;
+use crate::types::statics::{CastFrequency, CrewAction};
 use crate::types::un_actions::SayPhraseObservation;
 use crate::types::zones::Zone;
 
@@ -25148,6 +25148,25 @@ fn push_keyword_action(
     WaitingFor::Priority { player }
 }
 
+/// CR 702.122b + CR 702.171c + CR 603.2c: each paying creature crews or
+/// saddles separately, at payment.
+fn report_keyword_action_payment(
+    action: CrewAction,
+    source: ObjectIncarnationRef,
+    creature_ids: &[ObjectId],
+    events: &mut Vec<GameEvent>,
+) {
+    events.extend(
+        creature_ids
+            .iter()
+            .map(|&creature_id| GameEvent::KeywordActionCostPaid {
+                action,
+                source,
+                creature_id,
+            }),
+    );
+}
+
 /// CR 702.122a + CR 113.3b: Announce a Vehicle's crew ability. Pays the cost
 /// (tap selected creatures) and pushes a `KeywordAction::Crew` stack entry.
 /// The Vehicle animation happens at stack resolution, not here — opening a
@@ -25242,6 +25261,7 @@ fn handle_crew_announcement(
     record_crew_activation(state, vehicle_id);
     // CR 702.122b + CR 702.122c: the tapped creatures crewed this Vehicle.
     record_crew_payment(state, vehicle_id, creature_ids);
+    report_keyword_action_payment(CrewAction::Crew, source, creature_ids, events);
 
     Ok(push_keyword_action(
         state,
@@ -25571,6 +25591,7 @@ fn handle_saddle_announcement(
         crate::game::restrictions::tap_permanent_for_cost(state, player, cid, events)?;
     }
     record_saddle_payment(state, mount_id, creature_ids);
+    report_keyword_action_payment(CrewAction::Saddle, source, creature_ids, events);
 
     Ok(push_keyword_action(
         state,

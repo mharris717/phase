@@ -28,6 +28,7 @@ use super::mana::ManaCost;
 use super::mana::{ManaColor, ManaType};
 use super::phase::Phase;
 use super::player::{PlayerCounterKind, PlayerId};
+use super::statics::CrewAction;
 use super::stickers::StickerKind;
 use super::triggers::ExploredCard;
 use super::zones::Zone;
@@ -2507,8 +2508,8 @@ pub enum GameEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         targeter: Option<Targeter>,
     },
-    /// CR 702.122b + CR 702.122e: the crew ability resolved. The creatures
-    /// paid the cost even if the original Vehicle is no longer present.
+    /// CR 702.122e: the crew ability resolved. `creatures` lists who paid for
+    /// it, even if the original Vehicle is no longer present.
     VehicleCrewed {
         /// Present only on success. Payer triggers use the separate source pin.
         vehicle_id: Option<ObjectId>,
@@ -2539,6 +2540,14 @@ pub enum GameEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<ObjectIncarnationRef>,
         creatures: Vec<ObjectId>,
+    },
+    /// CR 702.122b + CR 702.171c: a creature crewed a Vehicle or saddled a
+    /// Mount by paying the cost. One event per paying creature.
+    KeywordActionCostPaid {
+        action: CrewAction,
+        /// The Vehicle or Mount whose ability was activated.
+        source: ObjectIncarnationRef,
+        creature_id: ObjectId,
     },
     ReplacementApplied {
         source_id: ObjectId,
@@ -3134,6 +3143,7 @@ impl GameEvent {
     pub(crate) fn crew_or_saddle_source(&self) -> Option<ObjectIncarnationRef> {
         match self {
             Self::VehicleCrewed { source, .. } | Self::Saddled { source, .. } => *source,
+            Self::KeywordActionCostPaid { source, .. } => Some(*source),
             Self::GameStarted
             | Self::LibraryPileDisclosed(_)
             | Self::HiddenSearchViewed { .. }

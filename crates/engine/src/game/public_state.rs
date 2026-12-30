@@ -579,6 +579,7 @@ pub fn mark_public_state_from_events(state: &mut GameState, events: &[GameEvent]
             | GameEvent::VehicleCrewed { .. }
             | GameEvent::Stationed { .. }
             | GameEvent::Saddled { .. }
+            | GameEvent::KeywordActionCostPaid { .. }
             | GameEvent::ReplacementApplied { .. }
             | GameEvent::DayNightChanged { .. }
             | GameEvent::CardsRevealed { .. }

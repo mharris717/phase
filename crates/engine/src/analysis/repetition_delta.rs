@@ -7412,6 +7412,14 @@ impl AdvanceOperands for GameEvent {
                 source.operands(f);
                 creatures.operands(f);
             }
+            Self::KeywordActionCostPaid {
+                action: _,
+                source,
+                creature_id,
+            } => {
+                source.operands(f);
+                creature_id.operands(f);
+            }
             Self::LibraryPileDisclosed(disclosure) => disclosure.private_cards.operands(f),
             Self::CardsRevealed {
                 player: _,

@@ -22,6 +22,7 @@ use engine::types::keywords::{Keyword, KeywordKind};
 use engine::types::mana::{ManaColor, ManaCost};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::statics::CrewAction;
 use engine::types::zones::Zone;
 use serde_json::{json, Value};
 
@@ -156,7 +157,9 @@ impl Activation {
         r.act(self.action(source, Some(payer))).unwrap();
         assert!(r.state().objects[&payer].tapped);
         assert_eq!(r.state().waiting_for, WaitingFor::Priority { player: P0 });
-        assert_eq!(r.state().stack.len(), 1);
+        // CR 603.3: every payer here but Bears triggers above the activation.
+        let pending = if payer_name == "Grizzly Bears" { 1 } else { 2 };
+        assert_eq!(r.state().stack.len(), pending);
         let entry = &r.state().stack[0];
         assert_eq!(entry.source_id, source);
         let StackEntryKind::KeywordAction { action } = &entry.kind else {
@@ -210,12 +213,12 @@ impl Activation {
             } else {
                 r.cast(spell).target_object(source).commit();
             }
-            assert_eq!(r.state().stack.len(), 2);
+            assert_eq!(r.state().stack.len(), pending + 1);
             assert_eq!(r.state().stack[0].id, entry_id);
-            assert_eq!(r.state().stack[1].id, spell);
+            assert_eq!(r.state().stack[pending].id, spell);
             resolve(&mut r, spell, order);
             assert_eq!(r.state().objects[&spell].zone, Zone::Graveyard);
-            assert_eq!(r.state().stack.len(), 1);
+            assert_eq!(r.state().stack.len(), pending);
             assert_eq!(r.state().stack[0].id, entry_id);
             let permanent = &r.state().objects[&source];
             assert_eq!(permanent.zone, Zone::Battlefield);
@@ -635,9 +638,8 @@ fn check_payer_trigger(
 
     // CR 702.122b + CR 702.171c: the creature paid the cost even if the
     // permanent it crewed or saddled has since left the battlefield.
-    resolve(&mut r, entry_id, [P0, P1]);
-    assert_eq!(r.state().stack.len(), 1, "{name} {activation:?}");
-    let trigger = &r.state().stack[0];
+    assert_eq!(r.state().stack.len(), 2, "{name} {activation:?}");
+    let trigger = &r.state().stack[1];
     assert_eq!(trigger.source_id, payer);
     assert_eq!(trigger.controller, P0);
     let StackEntryKind::TriggeredAbility {
@@ -647,58 +649,50 @@ fn check_payer_trigger(
     else {
         panic!("expected {name}'s triggered ability");
     };
-    let (recipient, creatures) = match (activation, event) {
-        (
-            Activation::Crew,
-            GameEvent::VehicleCrewed {
-                vehicle_id,
-                creatures,
-                ..
-            },
-        ) => (vehicle_id, creatures),
-        (
-            Activation::Saddle,
-            GameEvent::Saddled {
-                mount_id,
-                creatures,
-                ..
-            },
-        ) => (mount_id, creatures),
-        _ => panic!("unexpected trigger event: {event:?}"),
+    let GameEvent::KeywordActionCostPaid {
+        action,
+        source: paid_for,
+        creature_id,
+    } = event
+    else {
+        panic!("unexpected trigger event: {event:?}");
     };
-    assert_eq!(creatures, &[payer]);
-    assert_eq!(*recipient, (!flicker).then_some(source));
-    let log =
-        engine::game::log::resolve_log_entries(std::slice::from_ref(event), r.state(), r.state());
-    assert_eq!(log.len(), usize::from(!flicker));
-    let views = engine::game::derived_views::derive_views(r.state(), Some(P0));
-    let context = &views.stack_entry_details[&trigger.id].trigger_context;
-    let subject = if flicker {
-        PaymentSubjectView::CostOnly
-    } else {
-        PaymentSubjectView::Permanent
-    };
-    let event = match activation {
-        Activation::Crew => TriggerContextEvent::VehicleCrewed {
-            creatures: 1,
-            subject,
-        },
-        Activation::Saddle => TriggerContextEvent::Saddled {
-            creatures: 1,
-            subject,
-        },
+    let (expected_action, context_event) = match activation {
+        Activation::Crew => (
+            CrewAction::Crew,
+            TriggerContextEvent::VehicleCrewed {
+                creatures: 1,
+                subject: PaymentSubjectView::CostOnly,
+            },
+        ),
+        Activation::Saddle => (
+            CrewAction::Saddle,
+            TriggerContextEvent::Saddled {
+                creatures: 1,
+                subject: PaymentSubjectView::CostOnly,
+            },
+        ),
         Activation::Station => unreachable!(),
     };
+    assert_eq!(*action, expected_action);
+    assert_eq!(paid_for.object_id, source);
+    assert_eq!(*creature_id, payer);
+    let log =
+        engine::game::log::resolve_log_entries(std::slice::from_ref(event), r.state(), r.state());
+    assert!(log.is_empty());
+    let views = engine::game::derived_views::derive_views(r.state(), Some(P0));
+    let context = &views.stack_entry_details[&trigger.id].trigger_context;
     assert_eq!(
         context.as_slice(),
         &[TriggerContextDisplay {
-            event,
+            event: context_event,
             object_id: None,
             player: None
         }]
     );
     let trigger_id = trigger.id;
     resolve(&mut r, trigger_id, [P0, P1]);
+    resolve(&mut r, entry_id, [P0, P1]);
     assert!(r.state().stack.is_empty());
 
     // CR 400.7 + CR 608.2k: neither the effect of the activation nor
@@ -718,13 +712,19 @@ fn check_payer_trigger(
     (r, source, payer)
 }
 
-// These trigger and activation controls also pass before the fix.
-// The pre-existing missing keyword grants are outside their scope.
 #[test]
 fn payer_trigger_controls() {
-    check_payer_trigger(Activation::Crew, "Gearshift Ace", false);
-    check_payer_trigger(Activation::Crew, "Canyon Vaulter", false);
-    check_payer_trigger(Activation::Saddle, "Canyon Vaulter", false);
+    for (activation, name, keyword) in [
+        (Activation::Crew, "Gearshift Ace", Keyword::FirstStrike),
+        (Activation::Crew, "Canyon Vaulter", Keyword::Flying),
+        (Activation::Saddle, "Canyon Vaulter", Keyword::Flying),
+    ] {
+        let (r, permanent, _) = check_payer_trigger(activation, name, false);
+        assert!(
+            r.state().objects[&permanent].has_keyword(&keyword),
+            "{name} {activation:?}"
+        );
+    }
 }
 
 #[test]
@@ -770,8 +770,9 @@ fn departed_mount_returned_payer() {
     r.act(Activation::Saddle.action(mount, Some(rider)))
         .unwrap();
     assert!(r.state().objects[&rider].tapped);
-    assert_eq!(r.state().stack.len(), 1);
+    assert_eq!(r.state().stack.len(), 2);
     let entry = r.state().stack[0].id;
+    let trigger = r.state().stack[1].id;
 
     r.cast(destroy).target_object(mount).commit();
     resolve(&mut r, destroy, [P0, P1]);
@@ -780,7 +781,10 @@ fn departed_mount_returned_payer() {
     resolve(&mut r, blink, [P0, P1]);
     assert_eq!(r.state().objects[&rider].zone, Zone::Battlefield);
     assert_ne!(r.state().objects[&rider].incarnation, before);
-    assert_eq!(r.state().stack.len(), 1);
+    assert_eq!(r.state().stack.len(), 2);
+    // CR 608.2k: the Mount is gone, so the payer's ability finds nothing.
+    resolve(&mut r, trigger, [P0, P1]);
+    assert!(!r.state().objects[&rider].has_keyword(&Keyword::Flying));
 
     let events = resolve(&mut r, entry, [P0, P1]);
     assert!(
@@ -838,17 +842,20 @@ fn already_saddled_phased_mount_retains_payment_history() {
     r.act(Activation::Saddle.action(mount, Some(rider)))
         .unwrap();
     assert!(r.state().objects[&rider].tapped);
+    assert_eq!(r.state().stack.len(), 2);
     let second = r.state().stack[0].id;
+    let trigger = r.state().stack[1].id;
     r.cast(phase).target_object(mount).commit();
     resolve(&mut r, phase, [P0, P1]);
     r.cast(blink).target_object(rider).commit();
     resolve(&mut r, blink, [P0, P1]);
     assert_eq!(r.state().objects[&rider].zone, Zone::Battlefield);
     assert_ne!(r.state().objects[&rider].incarnation, rider_before);
-    assert_eq!(r.state().stack.len(), 1);
+    assert_eq!(r.state().stack.len(), 2);
     assert!(r.state().objects[&mount].is_phased_out());
     assert_eq!(r.state().objects[&mount].incarnation, mount_before);
 
+    resolve(&mut r, trigger, [P0, P1]);
     resolve(&mut r, second, [P0, P1]);
     assert!(
         r.state().stack.is_empty(),
@@ -884,15 +891,14 @@ fn pending_payer(activation: Activation, response: Response) -> PendingActivatio
         Activation::Station => unreachable!(),
     };
     let mut pending = activation.activate(source, payer, response);
-    resolve(&mut pending.runner, pending.entry_id, [P0, P1]);
     let stack = &pending.runner.state().stack;
-    assert_eq!(stack.len(), 1);
-    assert_eq!(stack[0].source_id, pending.payer);
+    assert_eq!(stack.len(), 2);
+    assert_eq!(stack[1].source_id, pending.payer);
     assert!(matches!(
-        stack[0].kind,
+        stack[1].kind,
         StackEntryKind::TriggeredAbility { .. }
     ));
-    pending.entry_id = stack[0].id;
+    pending.entry_id = stack[1].id;
     pending
 }
 
@@ -911,7 +917,7 @@ fn check_payer_restore(activation: Activation) {
         for mut wire in [raw, captured] {
             let mut restored = GameRunner::from_state(restore(wire.clone()).unwrap());
             resolve(&mut restored, entry_id, [P0, P1]);
-            assert!(restored.state().stack.is_empty());
+            assert_eq!(restored.state().stack.len(), 1);
             if matches!(activation, Activation::Crew) {
                 assert_eq!(
                     restored.state().objects[&source].perpetual_mods.len(),
@@ -926,15 +932,15 @@ fn check_payer_restore(activation: Activation) {
             } else {
                 &mut wire
             };
-            let event = &mut state["stack"][0]["kind"]["data"]["trigger_event"];
+            let event = &mut state["stack"][1]["kind"]["data"]["trigger_event"];
             let (kind, field) = match activation {
                 Activation::Crew => ("VehicleCrewed", "vehicle_id"),
                 Activation::Saddle => ("Saddled", "mount_id"),
                 Activation::Station => unreachable!(),
             };
-            assert_eq!(event["type"], kind);
-            assert_eq!(event["data"]["creatures"], json!([payer]));
-            event["data"] = json!({ (field): source, "creatures": [payer] });
+            // Older saves fired this ability from the resolution report.
+            assert_eq!(event["type"], "KeywordActionCostPaid");
+            *event = json!({ "type": kind, "data": { (field): source, "creatures": [payer] } });
             // The same old event in the journal alone cannot resume an effect.
             let mut history = serde_json::to_value(restored.state()).unwrap();
             let mut changed = 0;
@@ -1061,65 +1067,40 @@ fn check_payer_phase_in(activation: Activation) {
         | (Activation::Saddle, WaitingFor::SaddleMount {player:P0, mount_id:id, ..}) if *id == source));
     r.act(activation.action(source, Some(payer))).unwrap();
     assert!(r.state().objects[&payer].tapped);
-    assert_eq!(r.state().stack.len(), 1);
+    assert_eq!(r.state().stack.len(), 2);
     let activation_id = r.state().stack[0].id;
+    let entry_id = r.state().stack[1].id;
     imprison(&mut r, prison, source, 3);
-    let events = resolve(&mut r, activation_id, [P0, P1]);
-    assert!(!events.iter().any(|e| matches!(
-        e,
-        GameEvent::VehicleCrewed {
-            vehicle_id: Some(_),
-            ..
-        } | GameEvent::Saddled {
-            mount_id: Some(_),
-            ..
-        }
-    )));
-    assert_eq!(r.state().stack.len(), 1);
-    assert_eq!(r.state().stack[0].source_id, payer);
-    let entry_id = r.state().stack[0].id;
+    assert_eq!(r.state().stack.len(), 2);
     let wire = serde_json::to_value(r.state()).unwrap();
     let mut absent = GameRunner::from_state(restore(wire).unwrap());
     assert!(absent.state().objects[&source].is_phased_out());
-    assert!(!absent.state().objects[&source].is_saddled);
     resolve(&mut absent, entry_id, [P0, P1]);
     assert!(absent.state().objects[&source].perpetual_mods.is_empty());
+    assert!(!absent.state().objects[&source].has_keyword(&Keyword::Flying));
     release(&mut r, prison, disenchant);
     assert!(r.state().objects[&source].is_phased_in());
     assert_eq!(r.state().objects[&source].incarnation, original);
-    if matches!(activation, Activation::Saddle) {
-        // The pre-existing missing flying grant is independent of the referent.
-        let StackEntryKind::TriggeredAbility {
-            trigger_event: Some(event),
-            ..
-        } = &r.state().stack[0].kind
-        else {
-            unreachable!()
-        };
-        let mut context = r.state().clone();
-        context.current_trigger_event = Some(event.clone());
-        assert_eq!(
-            engine::game::targeting::resolve_event_context_target(
-                &context,
-                &engine::types::ability::TargetFilter::ParentTarget,
-                payer
-            ),
-            Some(engine::types::ability::TargetRef::Object(source))
-        );
-    }
     resolve(&mut r, entry_id, [P0, P1]);
-    assert!(r.state().stack.is_empty());
-    if matches!(activation, Activation::Crew) {
-        assert_eq!(
-            r.state().objects[&source].perpetual_mods,
-            [PerpetualModification::ModifyPowerToughness {
-                power: QuantityExpr::Fixed { value: 1 },
-                toughness: QuantityExpr::Fixed { value: 0 },
-                keywords: Vec::new(),
-            }]
-        );
-        assert!(r.state().objects[&payer].perpetual_mods.is_empty());
+    match activation {
+        Activation::Crew => {
+            assert_eq!(
+                r.state().objects[&source].perpetual_mods,
+                [PerpetualModification::ModifyPowerToughness {
+                    power: QuantityExpr::Fixed { value: 1 },
+                    toughness: QuantityExpr::Fixed { value: 0 },
+                    keywords: Vec::new(),
+                }]
+            );
+            assert!(r.state().objects[&payer].perpetual_mods.is_empty());
+        }
+        Activation::Saddle => {
+            assert!(r.state().objects[&source].has_keyword(&Keyword::Flying))
+        }
+        Activation::Station => unreachable!(),
     }
+    resolve(&mut r, activation_id, [P0, P1]);
+    assert!(r.state().stack.is_empty());
 }
 
 #[test]
@@ -1536,13 +1517,26 @@ fn check_copied_saddle(case: CopiedSaddle) {
     r.act(Activation::Saddle.action(mount, Some(rider)))
         .unwrap();
     assert!(r.state().objects[&rider].tapped);
-    assert_eq!(r.state().stack.len(), 1);
+    assert_eq!(r.state().stack.len(), 2);
     let original = r.state().stack[0].id;
     assert!(
         matches!(&r.state().stack[0].kind, StackEntryKind::KeywordAction {
         action: KeywordAction::Saddle { paid_creature_ids, .. }
     } if paid_creature_ids == &[rider])
     );
+    // CR 702.171c: Vaulter's ability triggered once, at payment.
+    let trigger = r.state().stack[1].clone();
+    assert_eq!(trigger.source_id, rider);
+    assert_eq!(trigger.controller, P0);
+    assert!(matches!(&trigger.kind, StackEntryKind::TriggeredAbility {
+        trigger_event: Some(event), ..
+    } if *event == GameEvent::KeywordActionCostPaid {
+        action: CrewAction::Saddle,
+        source: ObjectIncarnationRef::of(mount, before),
+        creature_id: rider,
+    }));
+    resolve(&mut r, trigger.id, [P0, P1]);
+    assert!(r.state().objects[&mount].has_keyword(&Keyword::Flying));
 
     r.act(GameAction::ActivateAbility {
         source_id: engine,
@@ -1640,22 +1634,6 @@ fn check_copied_saddle(case: CopiedSaddle) {
             }
             r = GameRunner::from_state(restored);
         }
-        if entry == reporter {
-            assert_eq!(r.state().stack.len(), remaining + 1);
-            let trigger = r.state().stack.back().unwrap();
-            assert_eq!(trigger.source_id, rider);
-            assert_eq!(trigger.controller, P0);
-            let StackEntryKind::TriggeredAbility {
-                trigger_event: Some(event),
-                ..
-            } = &trigger.kind
-            else {
-                panic!("expected Canyon Vaulter's triggered ability");
-            };
-            assert_eq!(event, &report);
-            let id = trigger.id;
-            resolve(&mut r, id, [P0, P1]);
-        }
         assert_eq!(r.state().stack.len(), remaining);
     }
     let permanent = &r.state().objects[&mount];
@@ -1669,6 +1647,9 @@ fn check_copied_saddle(case: CopiedSaddle) {
         assert!(!r.state().objects[&rider].has_keyword(&Keyword::Flying));
     } else {
         assert_eq!(permanent.saddled_by, [live_ref(&r, rider)]);
+    }
+    if case == Unchanged {
+        assert!(permanent.has_keyword(&Keyword::Flying));
     }
 }
 

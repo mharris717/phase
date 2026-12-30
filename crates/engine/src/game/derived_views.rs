@@ -79,7 +79,7 @@ use crate::types::keywords::{Keyword, KeywordKind};
 use crate::types::layers::Layer;
 use crate::types::mana::{ManaColor, ManaCost, ManaPipId, ManaPool, PaymentContext};
 use crate::types::player::PlayerId;
-use crate::types::statics::{StaticMode, StaticModeKind};
+use crate::types::statics::{CrewAction, StaticMode, StaticModeKind};
 use crate::types::token_presets::PredefinedTokenKind;
 use crate::types::zones::{EtbTapState, Zone};
 
@@ -6992,6 +6992,19 @@ fn trigger_event_display_with_record(
                 TriggerContextEvent::VehicleCrewed { creatures, subject }
             } else {
                 TriggerContextEvent::Saddled { creatures, subject }
+            };
+            Some(TriggerContextDisplay {
+                event,
+                object_id: None,
+                player: None,
+            })
+        }
+        GameEvent::KeywordActionCostPaid { action, .. } => {
+            let (creatures, subject) = (1, PaymentSubjectView::CostOnly);
+            let event = match action {
+                CrewAction::Crew => TriggerContextEvent::VehicleCrewed { creatures, subject },
+                CrewAction::Saddle => TriggerContextEvent::Saddled { creatures, subject },
+                CrewAction::Station => return None,
             };
             Some(TriggerContextDisplay {
                 event,

@@ -28021,6 +28021,7 @@ fn collect_settled_discards(
             | GameEvent::VehicleCrewed { .. }
             | GameEvent::Stationed { .. }
             | GameEvent::Saddled { .. }
+            | GameEvent::KeywordActionCostPaid { .. }
             | GameEvent::ReplacementApplied { .. }
             | GameEvent::Transformed { .. }
             | GameEvent::Flipped { .. }

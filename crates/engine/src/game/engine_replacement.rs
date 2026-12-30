@@ -7803,6 +7803,7 @@ pub(crate) fn is_entry_event_of(event: &GameEvent, source_id: ObjectId) -> bool 
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Flipped { .. }
@@ -7979,6 +7980,7 @@ fn parked_event_holds(parked: &GameEvent, event: &GameEvent) -> bool {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Flipped { .. }
@@ -8431,6 +8433,7 @@ fn parked_entry_is_of_incarnation(event: &GameEvent, entrant: ObjectIncarnationR
             | GameEvent::VehicleCrewed { .. }
             | GameEvent::Stationed { .. }
             | GameEvent::Saddled { .. }
+            | GameEvent::KeywordActionCostPaid { .. }
             | GameEvent::ReplacementApplied { .. }
             | GameEvent::Transformed { .. }
             | GameEvent::Flipped { .. }
@@ -8930,6 +8933,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
             | GameEvent::VehicleCrewed { .. }
             | GameEvent::Stationed { .. }
             | GameEvent::Saddled { .. }
+            | GameEvent::KeywordActionCostPaid { .. }
             | GameEvent::ReplacementApplied { .. }
             | GameEvent::Transformed { .. }
             | GameEvent::Flipped { .. }
@@ -9100,6 +9104,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
         | GameEvent::VehicleCrewed { .. }
         | GameEvent::Stationed { .. }
         | GameEvent::Saddled { .. }
+        | GameEvent::KeywordActionCostPaid { .. }
         | GameEvent::ReplacementApplied { .. }
         | GameEvent::Transformed { .. }
         | GameEvent::Flipped { .. }
