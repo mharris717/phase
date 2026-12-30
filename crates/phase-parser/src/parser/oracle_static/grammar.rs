@@ -1520,7 +1520,12 @@ pub(crate) fn parse_loss_enumeration(input: &str) -> OracleResult<'_, Vec<LossMe
                         // is not pre-consumed by ", ".
                         alt((tag(", and "), tag(" and "), tag(", "))),
                         alt((
-                            value(LossMember::Abilities, tag("abilities")),
+                            // "all abilities except mana abilities" (Blood Sun,
+                            // Town-Razer Tyrant) keeps some: not this member.
+                            value(
+                                LossMember::Abilities,
+                                terminated(tag("abilities"), not(tag(" except "))),
+                            ),
                             value(LossMember::CardTypes, tag("card types")),
                             value(LossMember::CreatureTypes, tag("creature types")),
                             value(LossMember::LandTypes, tag("land types")),

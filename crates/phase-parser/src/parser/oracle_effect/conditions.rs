@@ -1600,7 +1600,10 @@ pub(super) fn strip_unless_entered_suffix(
     ctx: &mut ParseContext,
 ) -> (UnlessSuffixStrip, String) {
     let lower = text.to_lowercase();
-    let tp = TextPair::new(text, &lower);
+    // CR 113.10: an "unless" inside a quoted ability belongs to that ability
+    // (Town-Razer Tyrant). The mask keeps the byte offsets of `lower`.
+    let masked = nom_primitives::mask_double_quoted_spans_preserving_len(&lower);
+    let tp = TextPair::new(&masked, &masked);
     for pattern in &[
         "unless ~ entered this turn",
         "unless this creature entered this turn",
@@ -1610,15 +1613,21 @@ pub(super) fn strip_unless_entered_suffix(
                 UnlessSuffixStrip::Parsed(AbilityCondition::Not {
                     condition: Box::new(AbilityCondition::SourceEnteredThisTurn),
                 }),
-                before.original.trim_end_matches('.').trim().to_string(),
+                text[..before.lower.len()]
+                    .trim_end_matches('.')
+                    .trim()
+                    .to_string(),
             );
         }
     }
-    if let Some((effect_part, condition_part)) = lower.rsplit_once(" unless ") {
-        let condition_text = condition_part.trim_end_matches('.');
+    if let Some((effect, condition)) = tp.rsplit_around(" unless ") {
+        let effect_part = &text[..effect.lower.len()];
+        let condition_text = lower[lower.len() - condition.lower.len()..].trim_end_matches('.');
         if let Some(cond) = try_nom_condition_as_unless(condition_text, ctx) {
-            let effect_text = text[..effect_part.len()].trim().to_string();
-            return (UnlessSuffixStrip::Parsed(cond), effect_text);
+            return (
+                UnlessSuffixStrip::Parsed(cond),
+                effect_part.trim().to_string(),
+            );
         }
         return (
             UnlessSuffixStrip::Unrecognized {

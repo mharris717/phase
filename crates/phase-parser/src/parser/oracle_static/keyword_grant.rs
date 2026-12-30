@@ -4,6 +4,7 @@
 use super::prelude::*;
 #[allow(unused_imports)]
 use super::support::*;
+use nom::bytes::complete::take_till;
 use nom::character::complete::alphanumeric1;
 use nom::combinator::{not, peek};
 
@@ -1542,9 +1543,20 @@ pub(super) fn parse_continuous_modifications_for(
             if let Ok((suffix, pt)) = nom_primitives::parse_pt_modifier(rest_tp.lower.trim()) {
                 // Leave longer predicates such as "is a black Zombie in addition to ..."
                 // to the additive type and color parser below.
-                let colors = all_consuming(preceded(
-                    (tag(" and "), alt((tag("is "), tag("are ")))),
-                    parse_clause_before_optional_period,
+                let colors = alt((
+                    all_consuming(preceded(
+                        (tag(" and "), alt((tag("is "), tag("are ")))),
+                        parse_clause_before_optional_period,
+                    )),
+                    // The color sits between the P/T change and an ability grant:
+                    // "gets +1/+1, is black, and has …" (Possessed Nomad).
+                    preceded(
+                        (tag(", "), alt((tag("is "), tag("are ")))),
+                        terminated(
+                            take_until(", "),
+                            (tag(", "), opt(tag("and ")), parse_grant_verb),
+                        ),
+                    ),
                 ))
                 .parse(suffix)
                 .ok()
@@ -1834,20 +1846,24 @@ pub(super) fn parse_continuous_modifications_for(
         }
     }
 
-    // CR 205.3m + CR 613.1d: a "gain(s) all creature types" conjunct in any
-    // position of a coordinated predicate. `extract_keyword_clause` keeps only
-    // the tail after the last grant verb, so an interior conjunct is dropped
-    // there (Wings of Velis Vel: "has base power and toughness 4/4, gains all
-    // creature types, and gains flying"). The list path above already pushed
-    // the grant when the conjunct is the tail.
-    if !modifications.contains(&ContinuousModification::AddAllCreatureTypes)
-        && nom_primitives::scan_at_word_boundaries(
-            &unquoted_lower,
-            parse_all_creature_types_grant_conjunct,
-        )
-        .is_some()
-    {
-        modifications.push(ContinuousModification::AddAllCreatureTypes);
+    // CR 613.1f: `extract_keyword_clause` keeps only one grant conjunct, so an
+    // earlier one is dropped there. Read each of those too: "has trample, and
+    // has "…"" (Flaring Flame-Kin), "gains all creature types, and gains flying"
+    // (Wings of Velis Vel).
+    for conjunct in leading_grant_conjuncts(&unquoted_text) {
+        let mut granted = Vec::new();
+        for part in split_keyword_list(conjunct) {
+            push_grant_clause_modifications(
+                &mut granted,
+                part.as_ref(),
+                where_x_expression.as_deref(),
+            );
+        }
+        for modification in granted {
+            if !modifications.contains(&modification) {
+                modifications.push(modification);
+            }
+        }
     }
 
     // CR 613.1f: Pre-quote keyword recovery for compound lines like Swashbuckler's
@@ -1893,15 +1909,44 @@ pub(super) fn parse_continuous_modifications_for(
     modifications
 }
 
-/// nom combinator: a "gain(s)/has/have all creature types" conjunct ending at a
-/// conjunct boundary (",", " and ", " until", ".", or the end). The grant verb
-/// keeps "loses all creature types" out.
-fn parse_all_creature_types_grant_conjunct(input: &str) -> OracleResult<'_, ()> {
-    let (input, _) = alt((tag("gains "), tag("gain "), tag("has "), tag("have "))).parse(input)?;
-    let (input, _) = tag("all creature types").parse(input)?;
-    let (input, _) =
-        peek(alt((tag(","), tag(" and "), tag(" until "), tag("."), eof))).parse(input)?;
-    Ok((input, ()))
+/// The verb that introduces a granted ability in a continuous predicate. It ends
+/// the text when its object was a quoted ability, which is blanked.
+fn parse_grant_verb(input: &str) -> OracleResult<'_, &str> {
+    terminated(
+        alt((tag("gains"), tag("gain"), tag("has"), tag("have"))),
+        alt((tag(" "), eof)),
+    )
+    .parse(input)
+}
+
+/// The object of every grant verb in `text` except the last: the span from the
+/// verb to the comma or "and" that joins the next grant. "gets +2/+2, has
+/// trample, and has flying" yields "trample". Any other verb starts a clause of
+/// its own ("colors it doesn't have"). `text` has its quoted abilities blanked,
+/// so a verb inside one is never seen.
+fn leading_grant_conjuncts(text: &str) -> Vec<&str> {
+    let mut conjuncts = Vec::new();
+    let mut current =
+        nom_primitives::scan_preceded(text, parse_grant_verb).map(|(_, _, rest)| rest);
+    while let Some(object) = current {
+        // Words are scanned from their start, so a comma is read with the word
+        // it follows, which still belongs to the conjunct.
+        let next = nom_primitives::scan_preceded(object, |input| {
+            alt((
+                terminated(tag(""), (tag("and "), parse_grant_verb)),
+                terminated(
+                    take_till(|c| c == ' ' || c == ','),
+                    (tag(", "), opt(tag("and ")), parse_grant_verb),
+                ),
+            ))
+            .parse(input)
+        });
+        if let Some((before, last_word, _)) = next {
+            conjuncts.push(&object[..before.len() + last_word.len()]);
+        }
+        current = next.map(|(_, _, rest)| rest);
+    }
+    conjuncts
 }
 
 /// The clause-probe recipe the by-reference grant match evaluates: lowercase →

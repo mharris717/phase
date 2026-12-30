@@ -24142,6 +24142,17 @@ fn try_parse_for_each_effect(text: &str, ctx: &mut ParseContext) -> Option<Parse
     let numeric_base = numeric_base_storage.as_deref().unwrap_or(base_no_duration);
     let numeric_base_lower = numeric_base.to_lowercase();
     let numeric_ast = imperative::parse_numeric_imperative_ast(numeric_base, &numeric_base_lower);
+    // CR 613.1f + CR 613.4c: a pump joined to a keyword grant ("gain trample and
+    // get +1/+1 for each …", Tromp the Domains) is one continuous effect. A
+    // numeric pump would drop the keyword, so leave it to the subject predicate.
+    if matches!(numeric_ast, Some(NumericImperativeAst::Pump { .. }))
+        && nom_primitives::scan_preceded(&base_no_duration.to_lowercase(), |input| {
+            alt((tag::<_, _, OracleError<'_>>("gain "), tag("gains "))).parse(input)
+        })
+        .is_some()
+    {
+        return None;
+    }
     let quantity_ctx = for_each_quantity_context(base_no_duration, numeric_ast.as_ref(), ctx);
 
     // Parse the "for each" clause into a QuantityExpr. Try the full clause

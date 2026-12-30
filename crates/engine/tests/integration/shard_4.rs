@@ -267,6 +267,7 @@ mod kellan_daring_traveler_mana_value_gate;
 mod ketramose_exile_trigger_gate_4952;
 mod keyword_action_source;
 mod keyword_activation_cancel;
+mod keyword_beside_quoted_ability;
 mod keyword_grant_color;
 mod keyword_origins;
 mod kicked_instead_target;

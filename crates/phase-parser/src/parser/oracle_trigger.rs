@@ -6575,10 +6575,15 @@ fn unless_binds_to_later_instruction(lower: &str, unless_pos: usize) -> bool {
 /// - "sacrifice it unless you pay {E}{E}"                (CR 107.14 — UnlessCost::PayEnergy)
 fn hoist_unless_pay_modifier(text: &str) -> (String, Option<UnlessPayModifier>) {
     let lower = text.to_lowercase();
-    let tp = TextPair::new(text, &lower);
-    let Some(unless_pos) = tp.find(" unless ") else {
+    // CR 113.10: an "unless" inside a quoted ability belongs to that ability, which
+    // the grant captures (Veiled Apparition's "sacrifice this creature unless you
+    // pay {1}{U}").
+    let Some((before_unless, _)) =
+        TextPair::new(text, &lower).split_around_outside_quotes(" unless ")
+    else {
         return (text.to_string(), None);
     };
+    let unless_pos = before_unless.lower.len();
 
     // CR 603.7a + CR 118.12a (issue #4369): when the "unless you pay" lives in a
     // DELAYED-trigger sentence ("At the beginning of [the/your] next ..., sacrifice

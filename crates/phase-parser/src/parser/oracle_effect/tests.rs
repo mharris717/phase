@@ -14896,6 +14896,30 @@ fn for_each_token_non_controller_subject_not_misowned_via_fallback() {
     );
 }
 
+/// CR 613.1f + CR 613.4c: "for each" counts only the bonus, so a list that starts with a
+/// granted keyword is not one counted pump (Tromp the Domains).
+#[test]
+fn for_each_pump_declines_a_leading_keyword_grant() {
+    let text = "creatures you control gain trample and get +1/+1 for each basic land type among \
+                lands you control";
+    let for_each = try_parse_for_each_effect(text, &mut ParseContext::default());
+    assert!(for_each.is_none(), "{for_each:?}");
+    let Effect::GenericEffect {
+        static_abilities, ..
+    } = parse_effect(text)
+    else {
+        panic!("expected a continuous effect");
+    };
+    let modifications = &static_abilities[0].modifications;
+    assert!(modifications.iter().any(|modification| matches!(
+        modification,
+        ContinuousModification::AddKeyword {
+            keyword: Keyword::Trample
+        }
+    )));
+    assert_eq!(modifications.len(), 3, "{modifications:?}");
+}
+
 /// Companion for the "target opponent" non-controller creator — same hazard,
 /// different subject form. The arm must decline rather than mis-own to Controller.
 #[test]
@@ -42970,6 +42994,34 @@ fn strip_unless_entered_suffix_no_match() {
     let (strip, text) = strip_unless_entered_suffix("discard a card", &mut ParseContext::default());
     assert!(matches!(strip, UnlessSuffixStrip::Absent));
     assert_eq!(text, "discard a card");
+}
+
+/// CR 113.10: the quoted "unless" is part of the ability Veiled Serpent gains.
+#[test]
+fn strip_unless_leaves_a_quoted_unless_alone() {
+    let clause = "it becomes a 4/4 Serpent creature with \"This creature can't attack unless defending player controls an Island.\"";
+    let (strip, text) = strip_unless_entered_suffix(clause, &mut ParseContext::default());
+    assert_eq!(strip, UnlessSuffixStrip::Absent);
+    assert_eq!(text, clause);
+}
+
+/// CR 113.10: "all abilities except mana abilities" is not every ability, so
+/// the clause must not lower to a removal that takes the land's mana abilities.
+#[test]
+fn losing_all_but_mana_abilities_is_not_losing_all_abilities() {
+    let removes = |text: &str| {
+        let effect = format!("{:?}", parse_effect_chain(text, AbilityKind::Spell));
+        // allow-noncombinator: substring check on debug output, not parsing.
+        effect.contains("RemoveAllAbilities")
+    };
+    // Town-Razer Tyrant.
+    assert!(!removes(
+        "target nonbasic land you don't control loses all abilities except mana abilities and gains \"At the beginning of your upkeep, this permanent deals 2 damage to you unless you sacrifice it.\""
+    ));
+    // Merfolk Trickster.
+    assert!(removes(
+        "tap target creature an opponent controls. It loses all abilities until end of turn."
+    ));
 }
 
 #[test]

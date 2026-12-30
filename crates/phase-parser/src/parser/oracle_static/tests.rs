@@ -25222,6 +25222,54 @@ fn all_creature_types_grant_conjunct_in_every_position() {
     }
 }
 
+/// CR 613.1f + CR 105.3: a color and a keyword printed between the pump and a
+/// quoted ability join the same grant. Threshold and "as long as" are peeled
+/// before this function, so each body is the printed predicate.
+#[test]
+fn list_members_between_a_pump_and_a_quoted_ability_are_granted() {
+    let black = ContinuousModification::SetColor {
+        colors: vec![ManaColor::Black],
+    };
+    let trample = ContinuousModification::AddKeyword {
+        keyword: Keyword::Trample,
+    };
+    for (name, text, members) in [
+        (
+            "Wayward Angel",
+            "gets +3/+3, is black, has trample, and has \"At the beginning of your upkeep, sacrifice a creature.\"",
+            vec![&black, &trample],
+        ),
+        (
+            "Flaring Flame-Kin",
+            "gets +2/+2, has trample, and has \"{R}: This creature gets +1/+0 until end of turn.\"",
+            vec![&trample],
+        ),
+        (
+            "Possessed Nomad",
+            "gets +1/+1, is black, and has \"{2}{B}, {T}: Destroy target white creature.\"",
+            vec![&black],
+        ),
+    ] {
+        let mods = parse_continuous_modifications(text);
+        for member in &members {
+            assert_eq!(
+                mods.iter().filter(|m| m == member).count(),
+                1,
+                "{name}: {member:?} in {mods:?}"
+            );
+        }
+        // The pump's two halves, the members and the quoted ability, and nothing else.
+        assert_eq!(mods.len(), members.len() + 3, "{name}: {mods:?}");
+    }
+    // Buzzing Whack-a-Doodle: the second "has" opens its own sentence, so the
+    // first one's object is not a conjunct of this grant.
+    let mods = parse_continuous_modifications("has that ability. Otherwise, it has Buzz.");
+    assert!(
+        !mods.contains(&ContinuousModification::AddChosenKeyword),
+        "{mods:?}"
+    );
+}
+
 /// CR 205.1a + CR 613.1d: "loses all creature types" removes the creature
 /// subtypes in layer 4. It neither grants them nor strips a printed Changeling
 /// ability (CR 702.73a), which keeps applying first as a CDA (CR 613.3).

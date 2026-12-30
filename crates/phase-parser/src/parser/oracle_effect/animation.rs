@@ -11,7 +11,9 @@ use nom::Parser;
 use super::super::oracle_nom::error::{oracle_err, OracleError, OracleResult};
 use super::super::oracle_nom::primitives as nom_primitives;
 use super::super::oracle_nom::quantity as nom_quantity;
-use super::super::oracle_static::{is_all_creature_types_phrase, split_type_retention_clause};
+use super::super::oracle_static::{
+    is_all_creature_types_phrase, remove_trailing_quote_connector, split_type_retention_clause,
+};
 use super::super::oracle_util::{parse_count_expr_combinator, split_around};
 use super::token::{
     map_token_keyword, push_unique_string, split_token_keyword_list, title_case_word,
@@ -517,8 +519,8 @@ fn parse_base_pt_trailing_keyword_intro(input: &str) -> OracleResult<'_, ()> {
 
 fn parse_base_pt_trailing_grants(input: &str) -> OracleResult<'_, Vec<AnimationGrant>> {
     let (rest, _) = parse_base_pt_trailing_keyword_intro(input)?;
-    let (rest, raw_clause) = take_till(|c| c == '"' || c == '.').parse(rest)?;
-    let grants = split_token_keyword_list(raw_clause.trim())
+    let (rest, raw_clause) = take_till(|c| c == '.').parse(rest)?;
+    let grants = split_token_keyword_list(keyword_text_before_quote(raw_clause).trim())
         .into_iter()
         .filter_map(classify_animation_grant)
         .collect();
@@ -1033,14 +1035,12 @@ fn split_animation_keyword_clause(text: &str) -> (&str, Vec<AnimationGrant>) {
 
     let pos = before.len();
     let prefix = text[..pos].trim_end_matches(',').trim();
+    let keyword_text = keyword_text_before_quote(&text[pos + NEEDLE.len()..]);
     // allow-noncombinator: structural post-processing of an already-chunked
-    // keyword phrase (split at the first `"` above); this is not parsing
+    // keyword phrase (cut at the first `"` above); this is not parsing
     // dispatch. A nom-combinator rewrite would add a word-boundary scan
     // helper without improving correctness.
-    let keyword_text = text[pos + NEEDLE.len()..]
-        .split('"')
-        .next()
-        .unwrap_or("")
+    let keyword_text = keyword_text
         .trim()
         .trim_end_matches('.')
         .trim_end_matches(" in addition to its other types");
@@ -1058,6 +1058,22 @@ fn split_animation_keyword_clause(text: &str) -> (&str, Vec<AnimationGrant>) {
         .filter_map(classify_animation_grant)
         .collect();
     (prefix, grants)
+}
+
+/// CR 113.10: the part of an animation's ability list before its first quoted
+/// ability, without the connector that joined the two. "menace and "…"" yields
+/// "menace"; left in place, the "and" fuses with the last keyword and
+/// [`map_token_keyword`] drops it. The quoted ability is granted separately by
+/// `parse_quoted_ability_modifications`.
+fn keyword_text_before_quote(text: &str) -> String {
+    match take_until::<_, _, OracleError<'_>>("\"").parse(text) {
+        Ok((_, before)) => {
+            let mut before = before.to_string();
+            remove_trailing_quote_connector(&mut before);
+            before.trim_end().trim_end_matches(',').to_string()
+        }
+        Err(_) => text.to_string(),
+    }
 }
 
 /// Cut a trailing "that's/that is/it's/they're still a[n] <type>" rider off a
@@ -2218,6 +2234,32 @@ mod test_all_creature_types_grant {
             Some(AnimationGrant::Keyword(Keyword::Changeling)),
             "the printed keyword still maps"
         );
+    }
+
+    /// CR 113.10: the "and" that joins the last keyword to a quoted ability is
+    /// not part of the keyword.
+    #[test]
+    fn keyword_before_a_quoted_ability_is_granted() {
+        for (source, text, keywords) in [
+            (
+                "Hive of the Eye Tyrant",
+                "a 3/3 black Beholder creature with menace and \"Whenever this creature attacks, exile target card from defending player's graveyard.\"",
+                vec![Keyword::Menace],
+            ),
+            (
+                "Sparkshaper Visionary",
+                "3/3 blue Bird creatures with flying, hexproof, and \"Whenever this creature deals combat damage to a player, scry 1.\"",
+                vec![Keyword::Flying, Keyword::Hexproof],
+            ),
+            (
+                "Synthetic: no printed card joins these with a bare \"and\"; nearest is Goddric, Cloaked Reveler",
+                "a Spirit creature with base power and toughness 1/1 and has flying and \"{T}: Add {C}.\"",
+                vec![Keyword::Flying],
+            ),
+        ] {
+            let keywords: Vec<_> = keywords.into_iter().map(AnimationGrant::Keyword).collect();
+            assert_eq!(spec(text).grants, keywords, "{source}");
+        }
     }
 
     /// Every printed animation grant list lowers the same way: the type grant
