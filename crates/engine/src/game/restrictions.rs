@@ -878,18 +878,56 @@ fn entry_color_matches(record: &BattlefieldEntryRecord, color: &ManaColor) -> bo
     record.colors.iter().any(|entry_color| entry_color == color)
 }
 
-pub(crate) fn battlefield_entry_matches_filter(
+/// CR 109.1 + CR 400.7: how an entry row relates to the object "another" is measured from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryRelation {
+    Own,
+    Other,
+    /// No referent, so `FilterProp::Another` matches nothing.
+    Unknown,
+}
+
+/// CR 608.2i: this turn's battlefield entries matching `filter`, read from `player`'s
+/// point of view. `other_than` is the object "another" is measured from.
+///
+/// CR 400.7: only that object's newest row is its own entry. An earlier row under the
+/// same `ObjectId` belongs to a different object, so it counts as "another".
+pub(crate) fn matching_battlefield_entries<'a>(
+    state: &'a crate::types::game_state::GameState,
+    filter: &'a TargetFilter,
+    player: PlayerId,
+    other_than: Option<ObjectId>,
+) -> impl Iterator<Item = &'a BattlefieldEntryRecord> {
+    let entries = &state.battlefield_entries_this_turn;
+    let own_row = other_than.map(|id| entries.iter().rposition(|record| record.object_id == id));
+    entries
+        .iter()
+        .enumerate()
+        .filter(move |(index, record)| {
+            let relation = match own_row {
+                None => EntryRelation::Unknown,
+                Some(own) if own == Some(*index) => EntryRelation::Own,
+                Some(_) => EntryRelation::Other,
+            };
+            battlefield_entry_matches_filter(
+                record,
+                filter,
+                player,
+                &state.all_creature_types,
+                relation,
+            )
+        })
+        .map(|(_, record)| record)
+}
+
+fn battlefield_entry_matches_filter(
     record: &BattlefieldEntryRecord,
     filter: &TargetFilter,
     player: PlayerId,
     // CR 702.73a: runtime creature-type catalog, for Changeling subtype expansion
     // against the pre-layer entry snapshot.
     all_creature_types: &[String],
-    // CR 109.1: the ability source for the "another" exclusion. `None` on the
-    // player-attribute count paths that carry no ability source — there
-    // `FilterProp::Another` excludes nothing it could match (stays `false`),
-    // preserving the prior `_ => false` behavior.
-    source_id: Option<ObjectId>,
+    relation: EntryRelation,
 ) -> bool {
     match filter {
         TargetFilter::Any => true,
@@ -921,13 +959,10 @@ pub(crate) fn battlefield_entry_matches_filter(
                         crate::types::game_state::FaceState::FaceDown
                     )
                 }
-                // CR 109.1: "another [type]" is a same-object identity check —
-                // excludes the ability's own source object (e.g. Flying Drone's
-                // "another creature with flying entered this turn"). Mirrors the
-                // existing record-based Another check in game/filter.rs. With no
-                // source context the predicate cannot exclude self, so it stays
-                // false (the prior behavior for this prop on these paths).
-                FilterProp::Another => source_id.is_some_and(|s| record.object_id != s),
+                // CR 109.1: "another [type]" is a same-object identity check, decided
+                // for the whole ledger by `matching_battlefield_entries` (e.g. Flying
+                // Drone's "another creature with flying entered this turn").
+                FilterProp::Another => relation == EntryRelation::Other,
                 // CR 111.1 + CR 608.2i: use the token identity captured at entry.
                 FilterProp::Token => record.token_status == Some(EntryTokenStatus::Token),
                 FilterProp::NonToken => record.token_status == Some(EntryTokenStatus::Nontoken),
@@ -955,10 +990,10 @@ pub(crate) fn battlefield_entry_matches_filter(
         // with the callers failing closed on `None`). No printed card in the
         // class uses a top-level `Not` (measured: 0/34).
         TargetFilter::Or { filters } => filters.iter().any(|inner| {
-            battlefield_entry_matches_filter(record, inner, player, all_creature_types, source_id)
+            battlefield_entry_matches_filter(record, inner, player, all_creature_types, relation)
         }),
         TargetFilter::And { filters } => filters.iter().all(|inner| {
-            battlefield_entry_matches_filter(record, inner, player, all_creature_types, source_id)
+            battlefield_entry_matches_filter(record, inner, player, all_creature_types, relation)
         }),
         _ => false,
     }
@@ -2555,19 +2590,7 @@ fn evaluate_condition_for_granter(
             .iter()
             .any(|r| r.core_types.contains(&CoreType::Artifact) && r.controller == player),
         ParsedCondition::BattlefieldEntriesThisTurn { filter, count } => {
-            state
-                .battlefield_entries_this_turn
-                .iter()
-                .filter(|record| {
-                    battlefield_entry_matches_filter(
-                        record,
-                        filter,
-                        player,
-                        &state.all_creature_types,
-                        Some(source_id),
-                    )
-                })
-                .count() as u32
+            matching_battlefield_entries(state, filter, player, Some(source_id)).count() as u32
                 >= *count
         }
         ParsedCondition::CardsLeftYourGraveyardThisTurnAtLeast { count } => {
@@ -6365,7 +6388,6 @@ mod tests {
     #[test]
     fn ledger_guard_agrees_with_matcher() {
         let player = PlayerId(0);
-        let source_id = ObjectId(99);
         let record = BattlefieldEntryRecord {
             token_status: Some(EntryTokenStatus::Nontoken),
             object_id: ObjectId(10),
@@ -6405,7 +6427,13 @@ mod tests {
                 "{prop:?} is answered by the matcher, so the allow-list must name it"
             );
             assert!(
-                battlefield_entry_matches_filter(&record, &filter, player, &[], Some(source_id)),
+                battlefield_entry_matches_filter(
+                    &record,
+                    &filter,
+                    player,
+                    &[],
+                    EntryRelation::Other
+                ),
                 "{prop:?} must MATCH this record — otherwise the allow-list claims an \
                  evaluability the matcher does not have"
             );
@@ -6432,7 +6460,7 @@ mod tests {
                 &face_down_filter,
                 player,
                 &[],
-                Some(source_id)
+                EntryRelation::Other
             ),
             "FaceDown must MATCH a face-down record"
         );
@@ -6443,7 +6471,7 @@ mod tests {
                 &face_down_filter,
                 player,
                 &[],
-                Some(source_id)
+                EntryRelation::Other
             ),
             "FaceDown must NOT match a face-up record"
         );
@@ -6469,7 +6497,7 @@ mod tests {
                         &filter,
                         player,
                         &[],
-                        Some(source_id)
+                        EntryRelation::Other
                     ),
                     status == Some(expected_status),
                     "{filter:?} against {status:?}"
@@ -6508,7 +6536,7 @@ mod tests {
                 unsupported,
                 player,
                 &[],
-                Some(source_id)
+                EntryRelation::Other
             ));
         }
         assert!(ledger_filter_is_evaluable(&TargetFilter::Any));

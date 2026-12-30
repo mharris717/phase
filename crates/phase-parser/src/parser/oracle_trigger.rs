@@ -25721,6 +25721,8 @@ enum NonFirstExclusionForm {
 /// CR 603.2: this event qualifier is fire-time only, unlike a CR 603.4
 /// intervening-if condition. A recognized exclusion determiner commits the
 /// predicate, so a malformed repeated qualifier or tail fails closed.
+/// CR 603.2 + CR 102.1: a "during <window>" after "spell" is part of the same
+/// event, and the exclusion then says "that turn" instead of "each turn".
 fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse {
     // `parse_trigger_condition` passes the complete trigger head (including
     // "whenever"), while direct classifier tests pass its payload. Normalize
@@ -25762,14 +25764,14 @@ fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse
     let Ok((after_actor, actor)) = actor_parser.parse(input) else {
         return OtherThanFirstSpellParse::NotCandidate;
     };
-    let Ok((after_marker, first_qualifier)) = alt((
-        terminated(
-            take_until(" spell other than "),
-            tag::<_, _, OracleError<'_>>(" spell other than "),
-        ),
-        value("", tag("spell other than ")),
-    ))
-    .parse(after_actor) else {
+    let Some((first_qualifier, window, after_marker)) = scan_preceded(after_actor, |i| {
+        delimited(
+            tag::<_, _, OracleError<'_>>("spell "),
+            opt(terminated(parse_event_window, tag(" "))),
+            tag("other than "),
+        )
+        .parse(i)
+    }) else {
         return OtherThanFirstSpellParse::NotCandidate;
     };
     let Ok((after_determiner, form)) = alt((
@@ -25789,9 +25791,14 @@ fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse
     .parse(after_determiner) else {
         return OtherThanFirstSpellParse::Rejected;
     };
+    let period = if window.is_some() {
+        "that turn"
+    } else {
+        "each turn"
+    };
     let tail_is_valid = match (form, actor) {
         (NonFirstExclusionForm::Possessive, OtherThanFirstSpellActor::You) => {
-            all_consuming(tag::<_, _, OracleError<'_>>("each turn"))
+            all_consuming(tag::<_, _, OracleError<'_>>(period))
                 .parse(after_repeated)
                 .is_ok()
         }
@@ -25802,7 +25809,7 @@ fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse
             | OtherThanFirstSpellActor::EnchantedPlayer,
         ) => false,
         (NonFirstExclusionForm::Definite, OtherThanFirstSpellActor::You) => {
-            all_consuming(tag::<_, _, OracleError<'_>>("you cast each turn"))
+            all_consuming((tag::<_, _, OracleError<'_>>("you cast "), tag(period)))
                 .parse(after_repeated)
                 .is_ok()
         }
@@ -25811,10 +25818,13 @@ fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse
             OtherThanFirstSpellActor::Opponent
             | OtherThanFirstSpellActor::AnyPlayer
             | OtherThanFirstSpellActor::EnchantedPlayer,
-        ) => all_consuming(alt((
-            tag::<_, _, OracleError<'_>>("that player casts each turn"),
-            tag("they cast each turn"),
-        )))
+        ) => all_consuming((
+            alt((
+                tag::<_, _, OracleError<'_>>("that player casts "),
+                tag("they cast "),
+            )),
+            tag(period),
+        ))
         .parse(after_repeated)
         .is_ok(),
     };
@@ -25859,6 +25869,7 @@ fn parse_other_than_first_spell_trigger(input: &str) -> OtherThanFirstSpellParse
         comparator: Comparator::GT,
         filter: first_filter,
     });
+    attach_event_window(&mut def, window);
     OtherThanFirstSpellParse::Accepted(Box::new(def))
 }
 

@@ -24509,6 +24509,14 @@ fn try_parse_for_each_effect(text: &str, ctx: &mut ParseContext) -> Option<Parse
             .or_else(|| {
                 counter::counter_anaphor_created_token_binding(&counter_target_text_lower, ctx)
             })
+            // CR 608.2k: bare "it" is the object the trigger condition named; same
+            // authority as `counter::resolve_counter_placement_target`.
+            .or_else(|| {
+                all_consuming(nom_primitives::parse_object_recipient_pronoun)
+                    .parse(counter_target_text_lower.trim())
+                    .is_ok()
+                    .then(|| resolve_it_pronoun(ctx))
+            })
             .unwrap_or_else(|| {
                 // CR 608.2c: "put a counter on that <type> for each X" — when the
                 // counter target is an anaphoric back-reference (`that creature`,

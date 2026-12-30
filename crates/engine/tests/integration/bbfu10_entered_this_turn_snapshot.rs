@@ -403,13 +403,14 @@ fn bbfu10_cloudspire_or_filter_counts_mount_and_vehicle() {
 // T6 — `FilterProp::Another` still excludes the ability source
 // ===========================================================================
 
-/// T6 (hostile, two candidate authorities). Geralf's "each OTHER Zombie" must
-/// exclude the ability source's own ledger record. Both the source and another
-/// Zombie are recorded, so a dropped `source_id` would read 2.
+/// T6. Read with no recipient, as here, "each OTHER Zombie" excludes the ability
+/// source's own ledger record. (Geralf's trigger supplies the entering Zombie as
+/// the recipient and excludes that one instead; see `geralf_fleshwright_zombies`.)
+/// Both the source and another Zombie are recorded, so ignoring the source reads 2.
 ///
-/// REVERT-PROBE: pass `None` for `source_id` on the ledger resolution path
-/// (`game/quantity.rs`, the `BattlefieldEntriesThisTurn` arm) → `Another` can
-/// exclude nothing, the count becomes 2, FAIL.
+/// REVERT-PROBE: pass `None` for `other_than` on the ledger resolution path
+/// (`game/quantity.rs`, the `BattlefieldEntriesThisTurn` arm) → `Another` then
+/// matches nothing and the count becomes 0, FAIL.
 #[test]
 fn bbfu10_geralf_another_excludes_source() {
     let parsed = parse_card(

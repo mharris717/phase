@@ -1142,20 +1142,11 @@ pub(crate) fn candidate_player_scalar_with_state(
         }
         QuantityRef::BattlefieldEntriesThisTurn { filter, .. } => {
             Some(crate::game::arithmetic::usize_to_i32_saturating(
-                state
-                    .battlefield_entries_this_turn
-                    .iter()
-                    .filter(|record| {
-                        record.controller == candidate.id
-                            && crate::game::restrictions::battlefield_entry_matches_filter(
-                                record,
-                                filter,
-                                controller,
-                                &state.all_creature_types,
-                                None,
-                            )
-                    })
-                    .count(),
+                crate::game::restrictions::matching_battlefield_entries(
+                    state, filter, controller, None,
+                )
+                .filter(|record| record.controller == candidate.id)
+                .count(),
             ))
         }
         _ => None,

@@ -129564,6 +129564,87 @@ fn jiang_yanggu_alone_for_each_counter_binds_triggering_source() {
     );
 }
 
+/// CR 608.2k: "it" is the object the trigger condition named: the entering Zombie
+/// for Geralf, the source itself for Honored Dreyleader.
+#[test]
+fn for_each_counter_on_it_follows_trigger_subject() {
+    let put_counter = |oracle: &str, name: &str, subtype: &str, index: usize| {
+        let parsed = parse_oracle_text(
+            oracle,
+            name,
+            &[],
+            &["Creature".to_string()],
+            &[subtype.to_string()],
+        );
+        let execute = parsed.triggers[index].execute.as_deref();
+        match execute.expect("counter payoff").effect.as_ref() {
+            Effect::PutCounter { target, count, .. } => (target.clone(), count.clone()),
+            other => panic!("expected PutCounter, got {other:?}"),
+        }
+    };
+    let (target, count) = put_counter(
+        "Whenever you cast a spell during your turn other than your first spell that turn, create \
+        a 2/2 blue and black Zombie Rogue creature token.\nWhenever a Zombie you control enters, \
+        put a +1/+1 counter on it for each other Zombie that entered the battlefield under your \
+        control this turn.",
+        "Geralf, the Fleshwright",
+        "Warlock",
+        1,
+    );
+    assert_eq!(target, TargetFilter::TriggeringSource);
+    assert_eq!(
+        count,
+        QuantityExpr::Ref {
+            qty: QuantityRef::BattlefieldEntriesThisTurn {
+                player: PlayerScope::Controller,
+                filter: TargetFilter::Typed(
+                    TypedFilter::new(TypeFilter::Subtype("Zombie".to_string()))
+                        .properties(vec![FilterProp::Another]),
+                ),
+            },
+        }
+    );
+
+    let (target, _) = put_counter(
+        "Trample\nWhen this creature enters, put a +1/+1 counter on it for each other Squirrel \
+        and/or Food you control.\nWhenever another Squirrel or Food you control enters, put a \
+        +1/+1 counter on this creature.",
+        "Honored Dreyleader",
+        "Squirrel",
+        0,
+    );
+    assert_eq!(target, TargetFilter::SelfRef);
+}
+
+/// CR 608.2k: only a target that is exactly the pronoun binds to the trigger's
+/// object; a longer one keeps its present path. The longer text is synthetic. The
+/// nearest printed card, Sumala Sentry ("put a +1/+1 counter on it and a +1/+1
+/// counter on this creature."), has no "for each", so it does not reach this arm.
+#[test]
+fn for_each_counter_on_longer_target_does_not_bind_it() {
+    let target = |text: &str| {
+        let mut ctx = ParseContext {
+            subject: Some(TargetFilter::Typed(TypedFilter::creature())),
+            ..Default::default()
+        };
+        match try_parse_for_each_effect(text, &mut ctx).map(|clause| clause.effect) {
+            Some(Effect::PutCounter { target, .. }) => target,
+            other => panic!("expected PutCounter, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        target("put a +1/+1 counter on it for each creature you control"),
+        TargetFilter::TriggeringSource
+    );
+    assert_ne!(
+        target(
+            "put a +1/+1 counter on it and a +1/+1 counter on this creature for each creature \
+            you control"
+        ),
+        TargetFilter::TriggeringSource
+    );
+}
+
 #[test]
 fn for_each_counter_that_creature_preserves_parent_target_outside_non_self_triggers() {
     use crate::types::counter::CounterType;

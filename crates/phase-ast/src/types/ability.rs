@@ -8452,6 +8452,8 @@ pub enum FilterProp {
     /// attachment's host). With no recipient, a captured trigger source excludes
     /// only its exact live incarnation in the expected zone. Without a trigger
     /// source context, matching excludes the source object ID.
+    /// Battlefield-entry record matching excludes the newest entry of the bound
+    /// recipient, else of the source.
     /// Zone-change record matching excludes records whose `object_id` is the
     /// source. Spell-cost matching excludes the spell that is the source; with no
     /// spell bound it fails closed and never matches.
@@ -32731,8 +32733,11 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::CardsDiscardedThisTurn { player }
         | QuantityRef::TokensCreatedThisTurn { player, .. }
         | QuantityRef::PlayerActionsThisTurn { player, .. }
-        | QuantityRef::SacrificedThisTurn { player, .. }
-        | QuantityRef::BattlefieldEntriesThisTurn { player, .. } => player_scope_recipient_read(player),
+        | QuantityRef::SacrificedThisTurn { player, .. } => player_scope_recipient_read(player),
+        // CR 109.1: "other" in an entry count is measured from the recipient.
+        QuantityRef::BattlefieldEntriesThisTurn { player, filter } => {
+            player_scope_recipient_read(player).max(mode.nested(|| filter_recipient_read(filter)))
+        }
         QuantityRef::Power { scope, .. }
         | QuantityRef::BasePower { scope }
         | QuantityRef::Intensity { scope }
@@ -32804,8 +32809,8 @@ fn quantity_ref_recipient_read_with(
             | PlayerFilter::AnyOf { .. } => RecipientRead::Unread,
         },
         // Filter-bearing members use records, fresh contexts, or target-slot
-        // metadata, not the live recipient binding. Sacrifice/token/entry filters
-        // above are likewise record-based; only their player scopes can read it.
+        // metadata, not the live recipient binding. Sacrifice/token filters above
+        // are likewise record-based; only their player scopes can read it.
         QuantityRef::ControlledByEachPlayer { .. }
         | QuantityRef::ZoneChangeCountThisTurn { .. }
         | QuantityRef::ZoneChangeAggregateThisTurn { .. }

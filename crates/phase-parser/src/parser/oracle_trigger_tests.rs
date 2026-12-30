@@ -18876,6 +18876,35 @@ fn trigger_other_than_first_possessive_full_tracker_oracle() {
     );
 }
 
+// SHAPE: CR 603.2 + CR 102.1: the turn window is part of the event, so it is
+// checked when the spell is cast and not again on resolution.
+#[test]
+fn trigger_other_than_first_during_your_turn_keeps_window_and_ordinal() {
+    let def = parse_trigger_line(
+        "Whenever you cast a spell during your turn other than your first spell that turn, create a 2/2 blue and black Zombie Rogue creature token.",
+        "Geralf, the Fleshwright",
+    );
+    assert_eq!(def.mode, TriggerMode::SpellCast);
+    assert_eq!(def.valid_card, None);
+    assert_eq!(
+        def.constraint,
+        Some(TriggerConstraint::NthSpellThisTurn {
+            n: 1,
+            comparator: Comparator::GT,
+            filter: None,
+        })
+    );
+    assert_eq!(
+        def.condition,
+        Some(TriggerCondition::EventTime {
+            condition: Box::new(TriggerCondition::DuringPlayersTurn {
+                player: PlayerFilter::Controller,
+            }),
+        })
+    );
+    assert_no_unimplemented(def.execute.as_deref().expect("token payoff"));
+}
+
 // SHAPE: both grammatical forms share the same typed spell-quality axis.
 #[test]
 fn trigger_other_than_first_possessive_matches_repeated_quality() {
@@ -18910,6 +18939,7 @@ fn other_than_first_classifier_possessive_commitment_boundaries() {
         "you cast an instant spell other than your first instant spell each turn",
         "an opponent casts an instant spell other than the first instant spell that player casts each turn",
         "enchanted player casts a spell other than the first spell they cast each turn",
+        "you cast a spell during your turn other than your first spell that turn",
     ] {
         assert!(matches!(
             parse_other_than_first_spell_trigger(accepted),
@@ -18939,6 +18969,7 @@ fn other_than_first_classifier_possessive_commitment_boundaries() {
     for rejected in [
         "you cast a spell other than your first spell each turn or copies a spell",
         "you cast a spell other than your first spell that turn",
+        "you cast a spell during your turn other than your first spell each turn",
         "you cast a spell other than your first spell each turn extra",
         "you cast a spell other than your first spell",
         "you cast a spell other than your first each turn",

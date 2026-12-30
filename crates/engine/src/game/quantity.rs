@@ -7741,7 +7741,8 @@ fn resolve_ref_exact(
         }
         // CR 403.3 + CR 608.2h + CR 608.2i: Battlefield entries this turn for the
         // scoped player. CR 608.2i is the look-back exception that makes a
-        // departed permanent still count.
+        // departed permanent still count. CR 109.1: "other" excludes the recipient,
+        // else the source.
         QuantityRef::BattlefieldEntriesThisTurn { player, ref filter } => {
             resolve_per_player_scalar(
                 state,
@@ -7752,20 +7753,14 @@ fn resolve_ref_exact(
                 ability,
                 |scoped_player| {
                     usize_to_i32_saturating(
-                        state
-                            .battlefield_entries_this_turn
-                            .iter()
-                            .filter(|record| {
-                                record.controller == scoped_player.id
-                                    && crate::game::restrictions::battlefield_entry_matches_filter(
-                                        record,
-                                        filter,
-                                        controller,
-                                        &state.all_creature_types,
-                                        Some(filter_ctx.source_id),
-                                    )
-                            })
-                            .count(),
+                        crate::game::restrictions::matching_battlefield_entries(
+                            state,
+                            filter,
+                            controller,
+                            Some(filter_ctx.recipient_id.unwrap_or(filter_ctx.source_id)),
+                        )
+                        .filter(|record| record.controller == scoped_player.id)
+                        .count(),
                     )
                 },
             )
@@ -15142,6 +15137,10 @@ mod tests {
                 filter: other(),
             },
             QuantityRef::EnteredThisTurn { filter: other() },
+            QuantityRef::BattlefieldEntriesThisTurn {
+                player: PlayerScope::Controller,
+                filter: other(),
+            },
             QuantityRef::ZoneCardCount {
                 zone: ZoneRef::Graveyard,
                 card_types: vec![],
@@ -15306,10 +15305,6 @@ mod tests {
                 player: PlayerScope::Controller,
                 filter: other(),
             },
-            QuantityRef::BattlefieldEntriesThisTurn {
-                player: PlayerScope::Controller,
-                filter: other(),
-            },
             QuantityRef::SpellsCast {
                 scope: CountScope::Controller,
                 filter: Some(other()),
@@ -15383,8 +15378,7 @@ mod tests {
                 | QuantityRef::ZoneChangeCountThisTurn { filter, .. }
                 | QuantityRef::ZoneChangeAggregateThisTurn { filter, .. }
                 | QuantityRef::SacrificedThisTurn { filter, .. }
-                | QuantityRef::TokensCreatedThisTurn { filter, .. }
-                | QuantityRef::BattlefieldEntriesThisTurn { filter, .. } => Some(filter),
+                | QuantityRef::TokensCreatedThisTurn { filter, .. } => Some(filter),
                 QuantityRef::SpellsCast { filter, .. }
                 | QuantityRef::SpellsCastBeforeTriggeringSpell { filter, .. }
                 | QuantityRef::SpellsCastThisGame { filter, .. } => filter.as_ref(),
@@ -15559,6 +15553,8 @@ mod tests {
 
     /// CR 608.2h + CR 608.2i: record-backed populations and fresh nested
     /// contexts do not acquire the surrounding effect's recipient binding.
+    /// Battlefield entries are the exception: their "other" is measured from the
+    /// recipient (CR 109.1).
     #[test]
     fn recipient_read_unread_runtime_invariance() {
         let mut state = GameState::new_two_player(42);
@@ -15623,6 +15619,23 @@ mod tests {
                 },
             ]),
         );
+        let entries = QuantityExpr::Ref {
+            qty: QuantityRef::BattlefieldEntriesThisTurn {
+                player: PlayerScope::Controller,
+                filter: filter.clone(),
+            },
+        };
+        assert_eq!(
+            quantity_expr_recipient_read(&entries),
+            RecipientRead::PopulationIdentity
+        );
+        assert_eq!(
+            [counted, outside_population].map(|recipient| {
+                resolve_quantity_with_recipient(&state, &entries, PlayerId(0), source, recipient)
+            }),
+            [0, 1],
+            "the entry count excludes the recipient's own entry"
+        );
         let rows = [
             (
                 QuantityRef::ControlledByEachPlayer {
@@ -15640,13 +15653,6 @@ mod tests {
                         comparator: Comparator::EQ,
                         count: Box::new(QuantityExpr::Fixed { value: 1 }),
                     },
-                },
-                1,
-            ),
-            (
-                QuantityRef::BattlefieldEntriesThisTurn {
-                    player: PlayerScope::Controller,
-                    filter: filter.clone(),
                 },
                 1,
             ),
@@ -15703,7 +15709,6 @@ mod tests {
         for (qty, expected) in rows {
             let row_filter = match &qty {
                 QuantityRef::ControlledByEachPlayer { filter, .. }
-                | QuantityRef::BattlefieldEntriesThisTurn { filter, .. }
                 | QuantityRef::SacrificedThisTurn { filter, .. }
                 | QuantityRef::TokensCreatedThisTurn { filter, .. }
                 | QuantityRef::ZoneChangeCountThisTurn { filter, .. }
