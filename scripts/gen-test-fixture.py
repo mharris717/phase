@@ -87,6 +87,7 @@ PARSER_BACKED_FIXTURE_CARDS = {
     "face yourself",
     "flourishing grapple",
     "hog-monkey rampage",
+    "icefall regent",
     "irontread crusher",
     "kaheera, the orphanguard",
     "lake silencio",
