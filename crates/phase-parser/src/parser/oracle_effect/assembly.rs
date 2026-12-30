@@ -58,7 +58,8 @@ use super::lower::{
     effect_publishes_revealed_subject, ensure_remember_card_after_object_choice,
     exclude_created_tokens_from_other_population, exclude_this_way_cards_from_other_linked_pile,
     extract_bounded_target_multi_target, extract_exact_target_multi_target,
-    extract_verb_up_to_multi_target, fold_copy_spell_gains_haste_and_quoted_grant,
+    extract_untargeted_move_count, extract_verb_up_to_multi_target,
+    fold_copy_spell_gains_haste_and_quoted_grant,
     fold_deal_damage_then_prevent_into_computed_amount, fold_enters_this_way_counter_rider,
     fold_exile_resolving_rider, fold_search_choose_type_conditional_destination,
     fold_token_it_has_grants_into_token_statics, gate_other_revealed_card_on_multiplayer_reveal,
@@ -4565,6 +4566,11 @@ pub(crate) fn assemble_effect_chain_with_provenance(
                 def = def.multi_target(spec.clone());
             } else if let Some(ref spec) = clause_ir.parsed.multi_target {
                 def = def.multi_target(spec.clone());
+            } else if let Some(spec) = extract_untargeted_move_count(
+                clause_ir.source.fragment().unwrap_or_default(),
+                &def.effect,
+            ) {
+                def = def.multi_target(spec);
             }
         }
         // CR 115.1 + CR 115.6 + CR 601.2c + CR 602.2b + CR 603.3d: the Attach

@@ -2,7 +2,7 @@ use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::game::stack;
 use crate::game::zone_pipeline::{
     self, BatchMoveResult, MoveActors, PausedMoveOwner, SimultaneousMoveResult,
-    StagedChangeZoneOutcome, ZoneMoveRequest, ZoneMoveResult,
+    StagedChangeZoneOutcome, ZoneMoveRequest,
 };
 use crate::types::ability::{
     BounceSelection, ControllerRef, Effect, EffectError, EffectKind, EffectResolutionResult,
@@ -92,6 +92,98 @@ fn untargeted_battlefield_pool(
         .copied()
         .filter(|id| crate::game::filter::matches_target_filter(state, *id, filter, &ctx))
         .collect()
+}
+
+/// How an untargeted return proceeds over the objects it may take.
+enum UntargetedReturn {
+    /// CR 609.3: nothing is left to choose; these objects return.
+    Move(Vec<ObjectId>),
+    Choose(UntargetedReturnPick),
+}
+
+struct UntargetedReturnPick {
+    cards: Vec<ObjectId>,
+    count: usize,
+    min_count: usize,
+    up_to: bool,
+}
+
+/// CR 608.2d + CR 609.3: an untargeted return takes its printed count ("return
+/// three creatures you control", Dust Elemental), or everything eligible when
+/// there is no more than that. Without a printed count it takes one.
+fn untargeted_return(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    eligible: Vec<ObjectId>,
+) -> UntargetedReturn {
+    let (count, min_count, up_to) =
+        super::change_zone::pick_cardinality_of_what_exists(state, ability, eligible.len())
+            .unwrap_or_else(|| {
+                let one = eligible.len().min(1);
+                (one, one, false)
+            });
+    if count == 0 || min_count == eligible.len() {
+        return UntargetedReturn::Move(if count == 0 { vec![] } else { eligible });
+    }
+    UntargetedReturn::Choose(UntargetedReturnPick {
+        cards: eligible,
+        count,
+        min_count,
+        up_to,
+    })
+}
+
+/// CR 608.2d: ask `player` which objects return. `EffectKind::ChangeZone` routes
+/// through the existing `EffectZoneChoice` intake
+/// (`engine_resolution_choices.rs`), which honors `destination`.
+fn set_untargeted_return_choice(
+    state: &mut GameState,
+    ability: &ResolvedAbility,
+    player: PlayerId,
+    pick: UntargetedReturnPick,
+    zone: Zone,
+    destination: Zone,
+) {
+    let UntargetedReturnPick {
+        cards,
+        count,
+        min_count,
+        up_to,
+    } = pick;
+    state.set_waiting_for(WaitingFor::EffectZoneChoice {
+        prior_choices: Default::default(),
+        performed_by: None,
+        player,
+        cards,
+        count,
+        min_count,
+        up_to,
+        source_id: ability.source_id,
+        effect_kind: EffectKind::ChangeZone,
+        zone,
+        destination: Some(destination),
+        enter_tapped: crate::types::zones::EtbTapState::Unspecified,
+        enter_transformed: false,
+        enters_under_player: None,
+        enters_attacking: false,
+        owner_library: false,
+        track_exiled_by_source: false,
+        face_down_in_exile: crate::types::ability::ExileConcealment::Public,
+        // CR 708.2a: bounce returns cards face up; no face-down entry.
+        face_down_profile: None,
+        with_entry_effect: None,
+        enter_with_counters: vec![],
+        conditional_enter_with_counters: vec![],
+        count_param: 0,
+        library_position: None,
+        library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
+        mass_library_order: None,
+        is_cost_payment: false,
+        enters_modified_if: None,
+        duration: None,
+        privacy_zones: None,
+        entry_withheld: None,
+    });
 }
 
 /// CR 400.3 + CR 112.1: the moves that return `targets` to `destination`. An object
@@ -398,7 +490,7 @@ pub fn resolve(
     }
 
     let effective_targets = crate::game::targeting::resolved_targets(ability, target_filter, state);
-    let targets: Vec<_> = effective_targets
+    let mut targets: Vec<_> = effective_targets
         .iter()
         .filter_map(|t| {
             if let TargetRef::Object(id) = t {
@@ -441,8 +533,8 @@ pub fn resolve(
     // The targeting pipeline does NOT create target slots for non-targeted
     // effects (`extract_target_filter_from_effect` returns `None`), so
     // `targets` is empty here. Enumerate the eligible permanents on the
-    // battlefield matching the filter and either fizzle (0), auto-move (1),
-    // or surface an `EffectZoneChoice` scoped to the ability controller so
+    // battlefield matching the filter and either fizzle (0), move them all
+    // (the printed count covers them), or surface an `EffectZoneChoice` scoped to the ability controller so
     // they pick which permanent returns (multiple). Mirrors the
     // non-targeted graveyard branch below and the non-targeted
     // `Effect::Sacrifice` resolver path.
@@ -453,74 +545,21 @@ pub fn resolve(
     // semantics (Skullwinder-class).
     if non_targeting && targets.is_empty() && !filter_targets_zone(target_filter, Zone::Graveyard) {
         let eligible = untargeted_battlefield_pool(state, ability, target_filter);
-
-        match eligible.len() {
-            0 => {
-                // CR 608.2d: empty pool — the effect does nothing.
-            }
-            1 => {
-                // CR 614.6: route through the pipeline so destination redirects
-                // fire. A single applicable redirect never prompts; a CR 616.1
-                // ordering choice (two simultaneous redirects) is parked by
-                // `move_object` itself — bail and let the replacement-choice
-                // resume path deliver the paused move.
-                let req = ZoneMoveRequest::effect(eligible[0], destination, ability.source_id);
-                if let ZoneMoveResult::NeedsChoice(_) | ZoneMoveResult::NeedsAuraAttachmentChoice =
-                    zone_pipeline::move_object(state, req, events)
-                {
-                    return Ok(());
-                }
-            }
-            _ => {
-                // CR 608.2c + CR 608.2d: surface card selection scoped to the
-                // ability controller. `EffectKind::ChangeZone` routes through
-                // the existing `EffectZoneChoice` intake
-                // (`engine_resolution_choices.rs`) which honors `destination`
-                // for the battlefield → hand move.
-                state.set_waiting_for(WaitingFor::EffectZoneChoice {
-                    prior_choices: Default::default(),
-                    performed_by: None,
-                    player: ability.controller,
-                    cards: eligible,
-                    count: 1,
-                    min_count: 1,
-                    up_to: false,
-                    source_id: ability.source_id,
-                    effect_kind: EffectKind::ChangeZone,
-                    zone: Zone::Battlefield,
-                    destination: Some(destination),
-                    enter_tapped: crate::types::zones::EtbTapState::Unspecified,
-                    enter_transformed: false,
-                    enters_under_player: None,
-                    enters_attacking: false,
-                    owner_library: false,
-                    track_exiled_by_source: false,
-                    face_down_in_exile: crate::types::ability::ExileConcealment::Public,
-                    // CR 708.2a: bounce returns cards face up; no face-down entry.
-                    face_down_profile: None,
-                    with_entry_effect: None,
-                    enter_with_counters: vec![],
-                    conditional_enter_with_counters: vec![],
-                    count_param: 0,
-                    library_position: None,
-                    library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
-                    mass_library_order: None,
-                    is_cost_payment: false,
-                    enters_modified_if: None,
-                    duration: None,
-                    privacy_zones: None,
-                    entry_withheld: None,
-                });
+        // CR 608.2c + CR 608.2d: the ability controller makes the choice.
+        match untargeted_return(state, ability, eligible) {
+            UntargetedReturn::Move(cards) => targets = cards,
+            UntargetedReturn::Choose(pick) => {
+                set_untargeted_return_choice(
+                    state,
+                    ability,
+                    ability.controller,
+                    pick,
+                    Zone::Battlefield,
+                    destination,
+                );
                 return Ok(());
             }
         }
-
-        events.push(GameEvent::EffectResolved {
-            kind: EffectKind::from(&ability.effect),
-            source_id: ability.source_id,
-            subject: None,
-        });
-        return Ok(());
     }
 
     // CR 608.2c + CR 608.2d + CR 109.4 (issue #534): Non-targeted
@@ -531,8 +570,8 @@ pub fn resolve(
     // (or `ScopedPlayer` for a pre-`Choose` scope). With no targets and a
     // graveyard-scoped filter, `resolved_targets` returns empty and the
     // standard loop is a no-op — instead, enumerate the selecting player's
-    // graveyard against the filter and either move the sole match or surface
-    // an `EffectZoneChoice` scoped to that player so they (not the caster)
+    // graveyard against the filter and either move them all (the printed
+    // count covers them) or surface an `EffectZoneChoice` scoped to that player so they (not the caster)
     // pick which card returns.
     if targets.is_empty() && filter_targets_zone(target_filter, Zone::Graveyard) {
         // The selecting player is the chosen opponent when the filter is
@@ -554,76 +593,24 @@ pub fn resolve(
             })
             .collect();
 
-        match matching.len() {
-            0 => {
-                // CR 608.2d: empty pool — the chosen player can't make an
-                // impossible choice. Card ruling: "You may choose an opponent
-                // with no cards in their graveyard. In that case, they will
-                // not get to return anything."
-            }
-            1 => {
-                // CR 614.6: route through the pipeline so destination redirects
-                // fire. A single applicable redirect never prompts; a CR 616.1
-                // ordering choice (two simultaneous redirects) is parked by
-                // `move_object` itself — bail and let the replacement-choice
-                // resume path deliver the paused move.
-                let req = ZoneMoveRequest::effect(matching[0], destination, ability.source_id);
-                if let ZoneMoveResult::NeedsChoice(_) | ZoneMoveResult::NeedsAuraAttachmentChoice =
-                    zone_pipeline::move_object(state, req, events)
-                {
-                    return Ok(());
-                }
-            }
-            _ => {
-                // CR 608.2d: surface the card selection scoped to the chosen
-                // opponent — `player` is the selecting player, NOT the caster.
-                // `EffectKind::ChangeZone` routes through the existing
-                // `EffectZoneChoice` intake (`engine_resolution_choices.rs`)
-                // which honors `destination` for the graveyard → hand move.
-                state.set_waiting_for(WaitingFor::EffectZoneChoice {
-                    prior_choices: Default::default(),
-                    performed_by: None,
-                    player: selecting_player,
-                    cards: matching,
-                    count: 1,
-                    min_count: 1,
-                    up_to: false,
-                    source_id: ability.source_id,
-                    effect_kind: EffectKind::ChangeZone,
-                    zone: Zone::Graveyard,
-                    destination: Some(destination),
-                    enter_tapped: crate::types::zones::EtbTapState::Unspecified,
-                    enter_transformed: false,
-                    enters_under_player: None,
-                    enters_attacking: false,
-                    owner_library: false,
-                    track_exiled_by_source: false,
-                    face_down_in_exile: crate::types::ability::ExileConcealment::Public,
-                    // CR 708.2a: bounce returns cards face up; no face-down entry.
-                    face_down_profile: None,
-                    with_entry_effect: None,
-                    enter_with_counters: vec![],
-                    conditional_enter_with_counters: vec![],
-                    count_param: 0,
-                    library_position: None,
-                    library_shuffle: crate::types::ability::LibraryShuffleMode::PerObject,
-                    mass_library_order: None,
-                    is_cost_payment: false,
-                    enters_modified_if: None,
-                    duration: None,
-                    privacy_zones: None,
-                    entry_withheld: None,
-                });
+        // CR 608.2d: the choice belongs to `selecting_player`, NOT the caster. An
+        // empty pool moves nothing. Card ruling: "You may choose an opponent
+        // with no cards in their graveyard. In that case, they will not get to
+        // return anything."
+        match untargeted_return(state, ability, matching) {
+            UntargetedReturn::Move(cards) => targets = cards,
+            UntargetedReturn::Choose(pick) => {
+                set_untargeted_return_choice(
+                    state,
+                    ability,
+                    selecting_player,
+                    pick,
+                    Zone::Graveyard,
+                    destination,
+                );
                 return Ok(());
             }
         }
-
-        events.push(GameEvent::EffectResolved {
-            kind: EffectKind::from(&ability.effect),
-            source_id: ability.source_id,
-            subject: None,
-        });
-        return Ok(());
     }
 
     // CR 400.3: each returned object goes to its owner's corresponding zone. All
@@ -693,8 +680,8 @@ fn publish_paused_return(
 }
 
 /// CR 101.4 + CR 608.2d: whether a `player_scope` fan-out of `ability` is an
-/// untargeted battlefield return ("each player returns a permanent they control
-/// to its owner's hand") whose per-player choices must all be made before any
+/// untargeted single battlefield return ("each player returns a permanent they
+/// control to its owner's hand") whose per-player choices must all be made before any
 /// chosen permanent moves.
 ///
 /// Only the bare instruction is collected. A per-player rider the generic
@@ -720,6 +707,7 @@ pub(super) fn should_collect_player_scope_choices(ability: &ResolvedAbility) -> 
         && ability.repeat_for.is_none()
         && ability.repeat_until.is_none()
         && ability.declares_return_result.is_none()
+        && ability.multi_target.is_none()
 }
 
 enum ScopedBounceStep {
@@ -2777,8 +2765,8 @@ mod tests {
 
     /// CR 115.1 + CR 608.2c: the zero-target short-circuit is only for
     /// targeted "up to N target ..." bounce. Non-targeted at-resolution bounce
-    /// must still enumerate legal permanents even if it happens to carry
-    /// optional multi-target metadata.
+    /// must still enumerate legal permanents, and "up to one" lets the player
+    /// return none (CR 608.2d).
     #[test]
     fn non_targeted_optional_bounce_still_prompts_at_resolution() {
         use crate::types::ability::{MultiTargetSpec, QuantityExpr, TypeFilter};
@@ -2839,7 +2827,7 @@ mod tests {
             } => {
                 assert_eq!(*player, PlayerId(0));
                 assert_eq!(*count, 1);
-                assert_eq!(*min_count, 1);
+                assert_eq!(*min_count, 0);
                 assert!(cards.contains(&own_bear));
                 assert!(cards.contains(&own_dragon));
             }

@@ -680,28 +680,32 @@ pub(crate) fn resolve_enters_under_player(
     }
 }
 
-/// CR 609.3 + CR 402.3: a mandatory, rider-free hand pick takes what exists.
+/// CR 609.3: a mandatory, rider-free pick takes what exists.
 ///
-/// The printed hand class ("target opponent exiles two cards from their hand")
-/// lets its owner choose from however many cards the hand holds; a one-card
-/// hand still exiles that card (Aim for the Head, Vessel of Malignity, Witness
-/// the End rulings). This predicate is scoped to that mandatory, rider-free
-/// hand-origin exile only. A graveyard origin, an optional pick, an
-/// `optional_for` fan-out, and a rider that reads the pick's own outcome are
-/// outside this change's scope and keep their prior behavior unchanged; saying
-/// nothing about whether that behavior is right. (Egon, God of Death's counted
-/// graveyard exile is a resolution cost, CR 118.12 + CR 118.3, not evidence
-/// about ordinary graveyard-zone moves.)
-fn hand_pick_takes_what_exists(ability: &ResolvedAbility) -> bool {
-    if !matches!(
-        &ability.effect,
-        Effect::ChangeZone {
-            origin: Some(Zone::Hand),
-            destination: Zone::Exile,
-            ..
-        }
-    ) || ability.optional
+/// "Target opponent exiles two cards from their hand" still exiles the only
+/// card of a one-card hand (Aim for the Head, Vessel of Malignity, Witness the
+/// End rulings), and "return two creature cards at random from your graveyard"
+/// returns the only one. An optional pick, an `optional_for` fan-out, and a
+/// rider that reads the pick's own outcome keep the exact count: there the pick
+/// is a price that must be paid in full (CR 118.12 + CR 118.3, Egon, God of
+/// Death).
+fn pick_takes_what_exists(ability: &ResolvedAbility) -> bool {
+    let Effect::ChangeZone {
+        origin,
+        destination,
+        ..
+    } = &ability.effect
+    else {
+        return false;
+    };
+    // CR 115.10a + CR 608.2d: outside the hand class, whose clause may name a
+    // target player, only an object choice timed for resolution is a pick.
+    let picks_at_resolution = matches!((origin, destination), (Some(Zone::Hand), Zone::Exile))
+        || matches!(ability.target_choice_timing, TargetChoiceTiming::Resolution);
+    if !picks_at_resolution
+        || ability.optional
         || ability.optional_for.is_some()
+        || ability.context.optional_effect_performed
     {
         return false;
     }
@@ -726,6 +730,25 @@ fn reads_preceding_outcome(condition: &AbilityCondition) -> bool {
         )
 }
 
+/// CR 609.3: the printed count of an untargeted pick, limited to the objects
+/// that are there, as (count, minimum, up to). `None` when the instruction
+/// prints no count or its count waits on an unannounced value.
+pub(super) fn pick_cardinality_of_what_exists(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    eligible_count: usize,
+) -> Option<(usize, usize, bool)> {
+    let spec = ability.multi_target.as_ref()?;
+    let bounds =
+        crate::game::ability_utils::resolve_multi_target_bounds(state, ability, spec, usize::MAX)
+            .ok()?;
+    Some((
+        bounds.max.min(eligible_count),
+        bounds.min.min(eligible_count),
+        bounds.min != bounds.max,
+    ))
+}
+
 /// CR 608.2c: Resolution-time choices use the resolved legal-cardinality bounds
 /// of the instruction, including a successful zero-card choice.
 fn resolution_choice_cardinality(
@@ -734,24 +757,13 @@ fn resolution_choice_cardinality(
     eligible_count: usize,
     up_to: bool,
 ) -> (usize, usize, bool) {
-    // CR 609.3: a mandatory, rider-free hand pick resolves its count against
-    // the hand's own population, so a short hand takes what exists instead of
+    // CR 609.3: a mandatory, rider-free pick resolves its count against the
+    // eligible population, so a short zone gives what it has instead of
     // erroring out of `resolve_multi_target_bounds`. An unbound quantity (X, a
     // named choice) keeps the ladder below.
-    if hand_pick_takes_what_exists(ability) {
-        if let Some(spec) = ability.multi_target.as_ref() {
-            if let Ok(bounds) = crate::game::ability_utils::resolve_multi_target_bounds(
-                state,
-                ability,
-                spec,
-                usize::MAX,
-            ) {
-                return (
-                    bounds.max.min(eligible_count),
-                    bounds.min.min(eligible_count),
-                    bounds.min != bounds.max,
-                );
-            }
+    if pick_takes_what_exists(ability) {
+        if let Some(cardinality) = pick_cardinality_of_what_exists(state, ability, eligible_count) {
+            return cardinality;
         }
     }
 
@@ -914,12 +926,25 @@ fn instruction_performer(
     match actor {
         LibraryInstructionActor::Controller => ability.controller,
         LibraryInstructionActor::LibraryPlayer => filter_controller,
-        LibraryInstructionActor::Player { player } => {
-            object_derived_performer(state, ability, player)
-                .or_else(|| super::resolve_player_for_context_ref(state, ability, player))
-                .unwrap_or(ability.controller)
+        LibraryInstructionActor::Player { .. } => {
+            named_performer(state, ability).unwrap_or(ability.controller)
         }
     }
+}
+
+/// CR 608.2c: the player an instruction names as its subject ("defending player
+/// exiles two permanents they control"). `None` when it names none, or the
+/// reference resolves to no player.
+fn named_performer(state: &GameState, ability: &ResolvedAbility) -> Option<PlayerId> {
+    let (Effect::ChangeZone { actor, .. } | Effect::ChangeZoneAll { actor, .. }) = &ability.effect
+    else {
+        return None;
+    };
+    let crate::types::ability::LibraryInstructionActor::Player { player } = actor else {
+        return None;
+    };
+    object_derived_performer(state, ability, player)
+        .or_else(|| super::resolve_player_for_context_ref(state, ability, player))
 }
 
 /// CR 608.2c + CR 109.4: "its controller exiles it" names the controller of
@@ -2189,8 +2214,8 @@ pub(super) fn resolve_with_arrivals(
         publish_finalized_owner_library_subjects(state, ability, &targeted_objects);
     }
 
-    // The card an untargeted instruction moves without a prompt, if any.
-    let picked: Option<ObjectId> = if targeted_objects.is_empty() {
+    // The cards an untargeted instruction moves without a prompt, if any.
+    let picked: Option<Vec<ObjectId>> = if targeted_objects.is_empty() {
         // CR 115.6: "Up to one target" — if the player chose zero targets during
         // targeting, the effect resolves doing nothing. Don't fall through to the
         // untargeted zone-scan path (which is for genuinely untargeted effects like
@@ -2428,25 +2453,31 @@ pub(super) fn resolve_with_arrivals(
             return Ok(completed_result(0));
         }
 
-        // CR 608.2c: a card picked at random, or the only eligible one, needs no
-        // prompt. It joins the member loop below, so the rest of the instruction
-        // follows it as it follows a targeted card.
-        let lone_pick = if choice_up_to || choice_count != 1 {
+        // CR 608.2c: cards picked at random, or the only eligible one, need no
+        // prompt. They join the member loop below, so the rest of the instruction
+        // follows them as it follows targeted cards.
+        let unprompted_pick = if choice_up_to {
             None
         } else if matches!(ability.target_selection_mode, TargetSelectionMode::Random) {
-            let index = state
-                .rng
-                .draw(RandomDraw::Outcome)
-                .random_range(0..eligible.len());
-            Some(eligible[index])
-        } else if let [only] = eligible.as_slice() {
-            Some(*only)
+            let mut pool = eligible.clone();
+            let mut drawn = Vec::with_capacity(choice_count);
+            while drawn.len() < choice_count && !pool.is_empty() {
+                let index = state
+                    .rng
+                    .draw(RandomDraw::Outcome)
+                    .random_range(0..pool.len());
+                drawn.push(pool.swap_remove(index));
+            }
+            Some(drawn)
         } else {
-            None
+            match eligible.as_slice() {
+                [only] if choice_count == 1 => Some(vec![*only]),
+                _ => None,
+            }
         };
-        if let Some(card) = lone_pick {
-            publish_finalized_owner_library_subjects(state, ability, &[card]);
-            Some(card)
+        if let Some(cards) = unprompted_pick {
+            publish_finalized_owner_library_subjects(state, ability, &cards);
+            Some(cards)
         } else {
             // CR 402.3: carry the producer's scan scope on the prompt only when it
             // reaches a private zone. The scope is part of `waiting_for`, so it is
@@ -2472,7 +2503,8 @@ pub(super) fn resolve_with_arrivals(
             });
             state.set_waiting_for(WaitingFor::EffectZoneChoice {
                 prior_choices: Default::default(),
-                player: filter_controller,
+                // CR 608.2d: the player the instruction names makes its choice.
+                player: named_performer(state, ability).unwrap_or(filter_controller),
                 cards: eligible,
                 count: choice_count,
                 min_count,
@@ -2533,12 +2565,13 @@ pub(super) fn resolve_with_arrivals(
         None
     };
 
+    let instruction_named_its_objects = picked.is_none();
     // CR 303.4f + CR 303.4i + CR 301.5e: the host these cards enter attached to,
     // resolved once for the whole group. A pause stores its bound value. An
     // untargeted pick keeps its own rule (`untargeted_pick_attach_host`).
     let (targeted_objects, entry_host_request) = match picked {
-        Some(card) => (
-            vec![card],
+        Some(cards) => (
+            cards,
             crate::types::proposed_event::TokenHostRequest::from_binding(false, pick_attach_host),
         ),
         None => (
@@ -2912,7 +2945,7 @@ pub(super) fn resolve_with_arrivals(
                         // when the resumed iteration completes. A picked card
                         // carries none, as a chosen one does: an amount paid
                         // before the move stays "that much" after it.
-                        moved_count: picked.is_none().then_some(moved_count),
+                        moved_count: instruction_named_its_objects.then_some(moved_count),
                         // CR 708.2a + CR 708.3: preserve the face-down profile so
                         // the resumed members of a paused face-down return still
                         // enter face down.
@@ -2980,7 +3013,7 @@ pub(super) fn resolve_with_arrivals(
                         // when the resumed iteration completes. A picked card
                         // carries none, as a chosen one does: an amount paid
                         // before the move stays "that much" after it.
-                        moved_count: picked.is_none().then_some(moved_count),
+                        moved_count: instruction_named_its_objects.then_some(moved_count),
                         // CR 708.2a + CR 708.3: preserve the face-down profile so
                         // the resumed members of a paused face-down return still
                         // enter face down.
@@ -6281,25 +6314,20 @@ mod tests {
         assert!(!state.cost_payment_failed_flag);
     }
 
-    /// CR 609.3 + CR 402.3: the clamp predicate is scoped to the mandatory,
-    /// rider-free hand-origin exile. A graveyard origin and the optional and
-    /// outcome-reading rider shapes are outside this change's scope, so each
-    /// row asserts only that [`hand_pick_takes_what_exists`] is false for it,
-    /// not what those shapes should do.
+    /// CR 609.3 + CR 118.3: a mandatory pick is limited to what exists from any
+    /// zone; the optional and outcome-reading shapes keep the exact count.
     #[test]
-    fn hand_pick_clamp_predicate_declines_graveyard_optional_and_rider_shapes() {
-        assert!(
-            hand_pick_takes_what_exists(&counted_zone_exile_ability(Zone::Hand, false)),
-            "the mandatory hand pick is the clamp's subject"
-        );
-        assert!(
-            !hand_pick_takes_what_exists(&counted_zone_exile_ability(Zone::Graveyard, false)),
-            "a graveyard origin is outside the hand class"
-        );
-        assert!(
-            !hand_pick_takes_what_exists(&counted_zone_exile_ability(Zone::Hand, true)),
-            "an optional hand pick keeps its own offer gate"
-        );
+    fn pick_clamp_predicate_declines_optional_and_rider_shapes() {
+        for origin in [Zone::Hand, Zone::Graveyard] {
+            assert!(
+                pick_takes_what_exists(&counted_zone_exile_ability(origin, false)),
+                "a mandatory pick from {origin:?} is the clamp's subject"
+            );
+            assert!(
+                !pick_takes_what_exists(&counted_zone_exile_ability(origin, true)),
+                "an optional pick from {origin:?} keeps its own offer gate"
+            );
+        }
 
         // Hand with an "if you can't" rider: the rider reads the outcome.
         let mut ridered = counted_zone_exile_ability(Zone::Hand, false);
@@ -6313,7 +6341,7 @@ mod tests {
         });
         ridered.sub_ability = Some(Box::new(rider));
         assert!(
-            !hand_pick_takes_what_exists(&ridered),
+            !pick_takes_what_exists(&ridered),
             "a rider that reads the pick's outcome keeps its own gate"
         );
     }
@@ -17006,6 +17034,34 @@ mod tests {
             Some(PlayerId(1)),
             "the subject of a random pick is the exiling player"
         );
+    }
+
+    /// CR 609.3: "return two creature cards at random from your graveyard"
+    /// (Moldgraf Monstrosity) returns two distinct cards without a prompt, or
+    /// the only one there is.
+    #[test]
+    fn counted_random_pick_moves_that_many_distinct_cards() {
+        for (eligible, moved) in [(4, 2), (2, 2), (1, 1)] {
+            let mut state = GameState::new_two_player(42);
+            for card in 0..eligible {
+                create_object(
+                    &mut state,
+                    CardId(9760 + card),
+                    PlayerId(0),
+                    "Graveyard Card".to_string(),
+                    Zone::Graveyard,
+                );
+            }
+            let mut ability = counted_zone_exile_ability(Zone::Graveyard, false);
+            ability.multi_target = Some(MultiTargetSpec::exact(QuantityExpr::Fixed { value: 2 }));
+            ability.target_selection_mode = TargetSelectionMode::Random;
+            resolve(&mut state, &ability, &mut Vec::new()).expect("the pick resolves");
+            assert!(
+                !matches!(state.waiting_for, WaitingFor::EffectZoneChoice { .. }),
+                "a random pick asks nobody"
+            );
+            assert_eq!(state.exile.len(), moved, "{eligible} eligible cards");
+        }
     }
 
     /// CR 608.2c + CR 609.3: only an at-random pick that finds no card records the

@@ -52,7 +52,7 @@ use crate::parser::oracle_ir::effect_chain::{
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
     AbilityCondition, AbilityCost, AbilityDefinition, AbilityKind, AggregateFunction,
-    AttackSubject, CardTypeSetSource, CastCostModifier, CastFromZoneDriver,
+    AttackSubject, BounceSelection, CardTypeSetSource, CastCostModifier, CastFromZoneDriver,
     CastPermissionConstraint, CastingPermission, ChoiceType, CoinFlipFilter, CoinFlipResult,
     CoinFlipRun, CombatHistoryScope, Comparator, ConjureSource, ContinuousEffectOnset,
     ContinuousModification, ControllerRef, CountBinding, DamageChannel, DamageSource,
@@ -11156,6 +11156,88 @@ pub(crate) fn extract_bounded_target_multi_target(text: &str) -> Option<MultiTar
     Some(spec)
 }
 
+/// CR 107.1 + CR 115.10a + CR 608.2d: the exact count of objects an instruction
+/// moves without targeting them: "return three creatures you control" (Dust
+/// Elemental), "defending player exiles two permanents they control" (Bane of
+/// Bala Ged), "return X cards at random from your graveyard" (Reap the Past).
+/// A single-object move has no count slot of its own, so the count rides
+/// `multi_target`, which the resolution-time picks read. An X the clause itself
+/// defines ("where X is …") is declined: nothing announces that value.
+pub(crate) fn extract_untargeted_move_count(
+    text: &str,
+    effect: &Effect,
+) -> Option<MultiTargetSpec> {
+    let target = match effect {
+        Effect::Bounce {
+            target,
+            selection: BounceSelection::AtResolution,
+            ..
+        } => target,
+        Effect::ChangeZone {
+            target,
+            origin,
+            up_to: false,
+            ..
+        } if *origin != Some(Zone::Library) => target,
+        _ => return None,
+    };
+    if target.is_context_ref() || *target == TargetFilter::Any {
+        return None;
+    }
+    let masked = nom_primitives::mask_double_quoted_spans_preserving_len(text);
+    let lower = masked.to_ascii_lowercase();
+    if nom_primitives::scan_contains(&lower, "where x is") {
+        return None;
+    }
+    // The first move verb owns the clause's object: "exile target creature and
+    // put two time counters on it" (Suspend) moves one card.
+    let (_, _, object) = nom_primitives::scan_preceded(&lower, |input| {
+        (
+            alt((
+                tag::<_, _, OracleError<'_>>("exile"),
+                tag("return"),
+                tag("put"),
+            )),
+            opt(tag("s")),
+            tag(" "),
+        )
+            .parse(input)
+    })?;
+    // "two target creatures" is announced, "two or more" is not exact, "two of
+    // them" picks from a named set, and "put X into" is a pronoun.
+    let (_, count) = terminated(
+        alt((
+            value(
+                QuantityExpr::Ref {
+                    qty: QuantityRef::Variable {
+                        name: "X".to_string(),
+                    },
+                },
+                tag::<_, _, OracleError<'_>>("x "),
+            ),
+            map(
+                verify(
+                    terminated(nom_primitives::parse_number, tag(" ")),
+                    |number| *number > 1,
+                ),
+                |number| QuantityExpr::Fixed {
+                    value: number as i32,
+                },
+            ),
+        )),
+        not(alt((
+            tag("target "),
+            tag("other target "),
+            tag("of "),
+            tag("or "),
+            tag("into "),
+        ))),
+    )
+    .parse(object)
+    .ok()?;
+    Some(MultiTargetSpec::exact(count))
+}
+
 /// CR 115.1 + CR 115.6 + CR 601.2c + CR 602.2b + CR 603.3d: Detect a clause
 /// whose printed "up to N target …" / "any number of target …" quantifier
 /// governs the clause's FIRST target phrase, wherever that phrase sits. The
@@ -19072,6 +19154,46 @@ mod tests {
                 "return one or two target permanent cards from your graveyard to your hand"
             ),
             Some(MultiTargetSpec::fixed(1, 2))
+        );
+    }
+
+    #[test]
+    fn untargeted_move_count_reads_only_exact_untargeted_moves() {
+        use crate::types::ability::BounceSelection;
+        let bounce = Effect::Bounce {
+            target: TargetFilter::Typed(TypedFilter::creature().controller(ControllerRef::You)),
+            destination: None,
+            selection: BounceSelection::AtResolution,
+        };
+        let count = |text: &str| super::extract_untargeted_move_count(text, &bounce);
+        assert_eq!(
+            count("return three creatures you control to their owner's hand"),
+            Some(MultiTargetSpec::exact(QuantityExpr::Fixed { value: 3 }))
+        );
+        assert_eq!(
+            count("Defending player exiles two permanents they control"),
+            Some(MultiTargetSpec::exact(QuantityExpr::Fixed { value: 2 }))
+        );
+        assert!(count("return X creatures you control to their owner's hand").is_some());
+        // The first is Suspend's; the rest are synthetic phrasings of neighboring shapes.
+        for text in [
+            "Exile target creature and put two time counters on it",
+            "return a creature you control to its owner's hand",
+            "return two target creatures to their owner's hand",
+            "return two of them to their owner's hand",
+            "return two or more creatures you control to their owner's hand",
+            "return X creatures you control to their owner's hand, where X is your speed",
+        ] {
+            assert_eq!(count(text), None, "{text}");
+        }
+        let targeted = Effect::Bounce {
+            target: TargetFilter::Typed(TypedFilter::creature()),
+            destination: None,
+            selection: BounceSelection::Targeted,
+        };
+        assert_eq!(
+            super::extract_untargeted_move_count("return three creatures", &targeted),
+            None
         );
     }
 
