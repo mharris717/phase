@@ -9,7 +9,7 @@
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::actions::GameAction;
 use engine::types::format::FormatConfig;
-use engine::types::game_state::WaitingFor;
+use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::ManaCost;
 use engine::types::phase::Phase;
@@ -36,11 +36,20 @@ fn libraries(scenario: &mut GameScenario, mana_values: &[u32]) {
     }
 }
 
-/// Plays on, with no attacks, clashing with `opponent`, until `done`.
-fn play_until(runner: &mut GameRunner, opponent: PlayerId, done: impl Fn(&GameRunner) -> bool) {
+/// The prompts of one clash: an opponent is chosen, then each player places their card.
+const ONE_CLASH: (usize, usize) = (1, 2);
+
+/// Plays on, with no attacks, clashing with `opponent`, until `done`. Counts the two kinds of clash
+/// prompt.
+fn play_until(
+    runner: &mut GameRunner,
+    opponent: PlayerId,
+    done: impl Fn(&GameRunner) -> bool,
+) -> (usize, usize) {
+    let (mut chosen, mut placed) = (0, 0);
     for _ in 0..600 {
         let action = match &runner.state().waiting_for {
-            WaitingFor::Priority { .. } if done(runner) => return,
+            WaitingFor::Priority { .. } if done(runner) => return (chosen, placed),
             WaitingFor::Priority { .. } => {
                 runner.pass_holding_team().unwrap();
                 continue;
@@ -49,8 +58,17 @@ fn play_until(runner: &mut GameRunner, opponent: PlayerId, done: impl Fn(&GameRu
                 runner.declare_attackers(&[]).unwrap();
                 continue;
             }
-            WaitingFor::ClashChooseOpponent { .. } => GameAction::ChooseClashOpponent { opponent },
-            WaitingFor::ClashCardPlacement { .. } => GameAction::ChooseTopOrBottom { top: true },
+            WaitingFor::ClashChooseOpponent { .. } => {
+                chosen += 1;
+                GameAction::ChooseClashOpponent { opponent }
+            }
+            WaitingFor::ClashCardPlacement { .. } => {
+                placed += 1;
+                GameAction::ChooseTopOrBottom { top: true }
+            }
+            WaitingFor::DiscardChoice { cards, .. } => GameAction::SelectCards {
+                cards: vec![cards[0]],
+            },
             other => panic!("unexpected prompt {other:?}"),
         };
         runner.act(action).unwrap();
@@ -93,7 +111,8 @@ fn lullaby(
         runner.state_mut().objects.get_mut(&id).unwrap().tapped = true;
     }
     runner.cast(spell).commit();
-    play_until(&mut runner, P2, |runner| runner.state().stack.is_empty());
+    let clash = play_until(&mut runner, P2, |runner| runner.state().stack.is_empty());
+    assert_eq!(clash, ONE_CLASH);
     (runner, bears)
 }
 
@@ -111,14 +130,37 @@ fn pollen_lullaby_holds_the_chosen_opponents_creatures_for_one_untap_step() {
     assert!(!tapped(&runner, bears[2]));
 }
 
-/// CR 502.3: it names the chosen opponent's untap step, not the one before it.
+/// CR 502.3: it names the chosen opponent's untap step. Seedborn Muse untaps P2's creature in P1's,
+/// and the hold still applies in P2's own.
 #[test]
-fn pollen_lullaby_lets_seedborn_muse_untap_in_an_earlier_untap_step() {
-    let (mut runner, bears) = lullaby([5, 9, 1], |scenario| {
+fn pollen_lullaby_outlasts_seedborn_muse_untapping_in_an_earlier_untap_step() {
+    let mut elves = None;
+    let (mut runner, _) = lullaby([5, 9, 1], |scenario| {
         scenario.add_creature_from_oracle(P2, "Seedborn Muse", 2, 4, SEEDBORN_MUSE);
+        elves = Some(
+            scenario
+                .add_creature_from_oracle(P2, "Llanowar Elves", 1, 1, "{T}: Add {G}.")
+                .id(),
+        );
     });
+    let elves = elves.unwrap();
     play_to_upkeep_of(&mut runner, P1);
-    assert!(!tapped(&runner, bears[2]));
+    assert!(!tapped(&runner, elves));
+    runner.act(GameAction::PassPriority).unwrap();
+    assert_eq!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: P2 }
+    );
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: elves,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .unwrap();
+    assert!(tapped(&runner, elves));
+    play_to_upkeep_of(&mut runner, P2);
+    assert!(tapped(&runner, elves));
 }
 
 #[test]
@@ -160,9 +202,10 @@ fn glance_controller(mana_values: [u32; 3]) -> PlayerId {
         .id();
     let mut runner = scenario.build();
     runner.cast(glance).target_object(bear).resolve();
-    play_until(&mut runner, P2, |runner| {
+    let clash = play_until(&mut runner, P2, |runner| {
         runner.state().phase == Phase::End && runner.state().stack.is_empty()
     });
+    assert_eq!(clash, ONE_CLASH);
     runner.state().objects[&bear].controller
 }
 
@@ -182,7 +225,8 @@ fn captivating_glance_gives_the_creature_to_the_chosen_opponent_unless_you_win()
     }
 }
 
-/// CR 608.2c: Pulling Teeth targets a player after the clash, so "that player" is the target.
+/// CR 608.2c: Pulling Teeth's text names "target player" after the clash, so "that player" is the
+/// target.
 #[test]
 fn pulling_teeth_makes_the_target_discard_not_the_clash_opponent() {
     let mut scenario = GameScenario::new_n_player(3, 42);
@@ -197,21 +241,8 @@ fn pulling_teeth_makes_the_target_discard_not_the_clash_opponent() {
         .id();
     let mut runner = scenario.build();
     runner.cast(spell).target_player(P1).commit();
-    for _ in 0..40 {
-        let action = match runner.state().waiting_for.clone() {
-            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => break,
-            WaitingFor::Priority { .. } => GameAction::PassPriority,
-            WaitingFor::ClashChooseOpponent { .. } => {
-                GameAction::ChooseClashOpponent { opponent: P2 }
-            }
-            WaitingFor::ClashCardPlacement { .. } => GameAction::ChooseTopOrBottom { top: true },
-            WaitingFor::DiscardChoice { cards, .. } => GameAction::SelectCards {
-                cards: vec![cards[0]],
-            },
-            other => panic!("unexpected prompt {other:?}"),
-        };
-        runner.act(action).unwrap();
-    }
+    let clash = play_until(&mut runner, P2, |runner| runner.state().stack.is_empty());
+    assert_eq!(clash, ONE_CLASH);
     assert_eq!(
         [P1, P2].map(|player| runner.state().players[usize::from(player.0)].hand.len()),
         [2, 3]
