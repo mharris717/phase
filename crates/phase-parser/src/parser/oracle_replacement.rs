@@ -10402,7 +10402,7 @@ pub(super) fn parse_oneshot_damage_replacement_with_subject(
     // damage this turn, prevent that damage". The subject is a DECLARED TARGET
     // (or the non-trigger anaphor "that creature"), so the prevention must carry
     // the chosen creature as the damage source (CR 609.7a capture) with a typed
-    // CR 609.7b recheck leaf. Tried before the generic "would deal ... this
+    // leaf saying what the target must be (CR 115.1). Tried before the generic "would deal ... this
     // turn" gate so the target subject is claimed here. The declared-target
     // subject is accepted in any ability body (spell, activated, triggered). The
     // branch returns `None` only on a subject mismatch, which falls through to
@@ -10677,7 +10677,7 @@ fn parse_oneshot_source_anaphor(input: &str) -> OracleResult<'_, &str> {
     tag("that creature").parse(input)
 }
 
-/// CR 615.1a + CR 614.1a + CR 115.1 + CR 609.7a + CR 609.7b: Parse the
+/// CR 615.1a + CR 614.1a + CR 115.1 + CR 609.7a: Parse the
 /// Awe-Strike-class one-shot TARGET-SOURCE prevention —
 ///
 ///   "The next time target creature would deal damage this turn, prevent that
@@ -10690,8 +10690,8 @@ fn parse_oneshot_source_anaphor(input: &str) -> OracleResult<'_, &str> {
 /// (see decline outcome 3). The prevention is source-scoped: the
 /// chosen creature is captured as the damage source (CR 609.7a `ParentTargetSlot`
 /// sentinel, concretized to `SpecificObject` at resolution) with a typed
-/// CR 609.7b recheck leaf (`Typed(creature)`; CR 115.1: the target slot is
-/// hosted by the source-filter `And`). The optional recipient phrase ("to you",
+/// leaf saying what the target must be (`Typed(creature)`; CR 115.1: the target
+/// slot is hosted by the source-filter `And`). The optional recipient phrase ("to you",
 /// "to one or more players") is a SCOPE carried in `target`, never a target.
 ///
 /// Pure nom combinators — the subject is isolated with `peek(take_until(...))`
@@ -40312,7 +40312,7 @@ mod snapshot_tests {
                         ],
                     }),
                     "the chosen target creature must be captured as the damage source \
-                     (CR 609.7a) with the typed CR 609.7b recheck leaf"
+                     (CR 609.7a) with the typed leaf the target must match (CR 115.1)"
                 );
                 assert_eq!(
                     prevention_duration,

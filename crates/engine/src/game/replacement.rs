@@ -8592,6 +8592,23 @@ fn chosen_source_matches(
     current == chosen || is_permanent_spell_successor(state, chosen, current)
 }
 
+/// CR 609.7a + CR 113.7a: whether `source` is one the replacement's source filter accepts.
+/// A filter that only names the chosen object is settled by its id, because a token that
+/// has left play is no longer an object to look up; `chosen_damage_source_admits` then
+/// checks which incarnation dealt the damage.
+fn damage_source_filter_matches(
+    state: &GameState,
+    def: &ReplacementDefinition,
+    filter: &TargetFilter,
+    source: ObjectId,
+    ctx: &FilterContext<'_>,
+) -> bool {
+    match filter {
+        TargetFilter::SpecificObject { id } if def.chosen_damage_source.is_some() => *id == source,
+        filter => matches_target_filter(state, source, filter, ctx),
+    }
+}
+
 /// CR 609.7a + CR 400.7: a shield whose source was chosen applies only to damage
 /// from that object. One without a recorded choice is left to its source filter.
 fn chosen_damage_source_admits(
@@ -14538,10 +14555,11 @@ fn object_replacement_candidate_applies_on_entry_board(
     if let Some(ref sf) = repl_def.damage_source_filter {
         // CR 614.1a: damage-source filters match the damage source object.
         if let ProposedEvent::Damage { source_id, .. } = event {
-            if !matches_target_filter(
+            if !damage_source_filter_matches(
                 state,
-                *source_id,
+                repl_def,
                 sf,
+                *source_id,
                 &FilterContext::from_source_with_controller(obj.id, replacement_player),
             ) {
                 return false;
@@ -16388,7 +16406,8 @@ fn find_applicable_replacements_for_batch(
                                 }
                                 None => FilterContext::from_source(state, source_host),
                             };
-                            if !matches_target_filter(state, *source_id, sf, &ctx) {
+                            if !damage_source_filter_matches(state, repl_def, sf, *source_id, &ctx)
+                            {
                                 continue;
                             }
                         }

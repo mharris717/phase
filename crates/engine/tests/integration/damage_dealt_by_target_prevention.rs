@@ -9,8 +9,9 @@
 use engine::game::combat::AttackTarget;
 use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
-use engine::types::game_state::WaitingFor;
+use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaColor, ManaCost, ManaType, ManaUnit};
 use engine::types::phase::Phase;
@@ -29,6 +30,8 @@ const INQUISITORS_SNARE: &str = "Prevent all damage target attacking or blocking
 const SHIELDMAGE_ELDER: &str = "Tap two untapped Clerics you control: Prevent all damage target creature would deal this turn.\nTap two untapped Wizards you control: Prevent all damage target spell would deal this turn.";
 const PRODIGAL_SORCERER: &str = "{T}: This creature deals 1 damage to any target.";
 const MOGG_FANATIC: &str = "Sacrifice this creature: It deals 1 damage to any target.";
+const STAFF_OF_NIN: &str = "At the beginning of your upkeep, draw a card.\n{T}: This artifact deals 1 damage to any target.";
+const DANCE_WITH_DEVILS: &str = "Create two 1/1 red Devil creature tokens. They have \"When this token dies, it deals 1 damage to any target.\"";
 const CLOUDSHIFT: &str = "Exile target creature you control, then return that card to the battlefield under your control.";
 
 fn mana(color: ManaType, count: usize) -> Vec<ManaUnit> {
@@ -37,6 +40,40 @@ fn mana(color: ManaType, count: usize) -> Vec<ManaUnit> {
 
 fn marked(runner: &GameRunner, object: ObjectId) -> u32 {
     runner.state().objects[&object].damage_marked(Reader::Outside)
+}
+
+/// CR 115.1 + CR 602.2b: activate `source`, check that it asks for one target among exactly
+/// `legal`, choose `target` and let the ability resolve.
+fn activate_naming(
+    runner: &mut GameRunner,
+    source: ObjectId,
+    legal: &[ObjectId],
+    target: ObjectId,
+) {
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: source,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("activate");
+    let WaitingFor::TargetSelection { target_slots, .. } = &runner.state().waiting_for else {
+        panic!("no target prompt: {:?}", runner.state().waiting_for);
+    };
+    let [slot] = target_slots.as_slice() else {
+        panic!("expected one target: {target_slots:?}");
+    };
+    let mut offered = slot.legal_targets.clone();
+    let mut expected: Vec<_> = legal.iter().copied().map(TargetRef::Object).collect();
+    offered.sort();
+    expected.sort();
+    assert_eq!(offered, expected);
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(target)),
+        })
+        .expect("choose the target");
+    runner.advance_until_stack_empty();
 }
 
 /// Declare `attackers` against P1 and open the declare-attackers priority window.
@@ -93,7 +130,7 @@ fn horn_of_deafening_prevents_only_the_targets_damage_all_turn() {
     let other = scenario.add_creature(P0, "Other Attacker", 2, 2).id();
     scenario.with_mana_pool(P0, mana(ManaType::Colorless, 2));
     let mut runner = scenario.build();
-    runner.activate(horn, 0).target_object(target).resolve();
+    activate_naming(&mut runner, horn, &[target, other], target);
 
     attack(&mut runner, &[target, other]);
     runner.combat_damage().assert_life_delta(P1, -2);
@@ -137,10 +174,12 @@ fn cephalid_illusionist_covers_both_directions_for_the_one_target() {
     let other_blocker = scenario.add_creature(P1, "Other's Blocker", 2, 3).id();
     scenario.with_mana_pool(P0, mana(ManaType::Blue, 3));
     let mut runner = scenario.build();
-    runner
-        .activate(illusionist, 0)
-        .target_object(target)
-        .resolve();
+    activate_naming(
+        &mut runner,
+        illusionist,
+        &[illusionist, target, other],
+        target,
+    );
 
     attack(&mut runner, &[target, other]);
     runner.pass_both_players();
@@ -234,7 +273,7 @@ fn gideon_of_the_trials_prevents_damage_from_a_target_artifact() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
     for player in [P0, P1] {
-        scenario.with_library_top(player, &["Plains", "Plains", "Plains"]);
+        scenario.with_library_top(player, &["Plains", "Plains", "Plains", "Plains", "Plains"]);
     }
     let gideon = scenario
         .add_planeswalker_from_oracle(
@@ -245,30 +284,74 @@ fn gideon_of_the_trials_prevents_damage_from_a_target_artifact() {
             GIDEON_OF_THE_TRIALS,
         )
         .id();
-    let rods: Vec<ObjectId> = (0..2)
-        .map(|_| {
-            scenario
-                .add_artifact_from_oracle(
-                    P1,
-                    "Rod of Ruin",
-                    "{3}, {T}: This artifact deals 1 damage to any target.",
-                )
-                .id()
-        })
-        .collect();
+    let [covered, other] = [0, 1].map(|_| {
+        scenario
+            .add_artifact_from_oracle(P1, "Staff of Nin", STAFF_OF_NIN)
+            .id()
+    });
     let mut runner = scenario.build();
-    runner.activate(gideon, 0).target_object(rods[0]).resolve();
+    activate_naming(&mut runner, gideon, &[gideon, covered, other], covered);
 
     next_main_phase_of(&mut runner, P1);
-    for (rod, lost) in [(rods[0], 0), (rods[1], -1)] {
-        for unit in mana(ManaType::Colorless, 3) {
-            runner.state_mut().players[1].mana_pool.add(unit);
-        }
+    for (staff, lost) in [(covered, 0), (other, -1)] {
         runner
-            .activate(rod, 0)
+            .activate(staff, 0)
             .target_player(P0)
             .resolve()
             .assert_life_delta(P0, lost);
+    }
+}
+
+/// CR 113.7a + CR 609.7a: a token that has died and ceased to exist (CR 111.7) still deals
+/// its damage, and the shield that named it still prevents that. The other Devil's goes through.
+#[test]
+fn gideon_of_the_trials_covers_a_token_that_has_ceased_to_exist() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let gideon = scenario
+        .add_planeswalker_from_oracle(
+            P0,
+            "Gideon of the Trials",
+            "Gideon",
+            3,
+            GIDEON_OF_THE_TRIALS,
+        )
+        .id();
+    let staffs = [0, 1].map(|_| {
+        scenario
+            .add_artifact_from_oracle(P0, "Staff of Nin", STAFF_OF_NIN)
+            .id()
+    });
+    let dance = scenario
+        .add_spell_to_hand_from_oracle(P0, "Dance with Devils", true, DANCE_WITH_DEVILS)
+        .id();
+    let mut runner = scenario.build();
+    runner.cast(dance).resolve();
+    let devils: Vec<ObjectId> = runner
+        .state()
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| runner.state().objects[id].is_token)
+        .collect();
+    let [covered, other] = devils[..] else {
+        panic!("two Devils: {devils:?}");
+    };
+    activate_naming(
+        &mut runner,
+        gideon,
+        &[gideon, staffs[0], staffs[1], covered, other],
+        covered,
+    );
+
+    for (staff, devil, lost) in [(staffs[0], covered, 0), (staffs[1], other, -1)] {
+        let outcome = runner
+            .activate(staff, 0)
+            .target_object(devil)
+            .target_player(P1)
+            .resolve();
+        outcome.assert_life_delta(P1, lost);
+        assert!(!runner.state().objects.contains_key(&devil));
     }
 }
 

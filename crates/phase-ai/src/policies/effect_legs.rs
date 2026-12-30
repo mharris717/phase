@@ -12,9 +12,9 @@
 use engine::game::filter::{matches_target_filter, FilterContext};
 use engine::game::players;
 use engine::types::ability::{
-    extract_target_filter_from_effect, Effect, EffectKind, EffectScope, PlayerFilter,
-    PlayerRelation, QuantityRef, ResolvedAbility, TapStateChange, TargetChoiceTiming, TargetFilter,
-    TargetRef,
+    damage_replacement_source_slot_filter, extract_target_filter_from_effect, Effect, EffectKind,
+    EffectScope, PlayerFilter, PlayerRelation, QuantityRef, ResolvedAbility, TapStateChange,
+    TargetChoiceTiming, TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::game_state::{
@@ -427,7 +427,9 @@ impl<'a> SlotChain<'a> {
 fn announces_target(node: &ResolvedAbility) -> bool {
     is_player_graveyard_exile(&node.effect)
         || (node.target_choice_timing == TargetChoiceTiming::Stack
-            && extract_target_filter_from_effect(&node.effect).is_some())
+            && node.reads_chosen_group.is_none()
+            && (extract_target_filter_from_effect(&node.effect).is_some()
+                || damage_replacement_source_slot_filter(&node.effect).is_some()))
 }
 
 /// "Exile target player's graveyard."
@@ -665,6 +667,7 @@ mod tests {
     const SINS_OF_THE_FATHER: &str = "(As this Saga enters and after your draw step, add a lore counter. Sacrifice after III.)\nI — Each opponent sacrifices a nontoken creature of their choice.\nII — For each opponent, you create a 2/1 red Klingon Warrior creature token with haste.\nIII — Exile target player's graveyard. Each opponent loses life equal to the number of creature cards exiled this way.";
     const TITANIAS_COMMAND: &str = "Choose two —\n• Exile target player's graveyard. You gain 1 life for each card exiled this way.\n• Search your library for up to two land cards, put them onto the battlefield tapped, then shuffle.\n• Create two 2/2 green Bear creature tokens.\n• Put two +1/+1 counters on each creature you control.";
     const CONSUME_STRENGTH: &str = "Target creature gets +2/+2 until end of turn. Another target creature gets -2/-2 until end of turn.";
+    const AZORIUS_PLOY: &str = "Prevent all combat damage target creature would deal this turn.\nPrevent all combat damage that would be dealt to target creature this turn.";
     const MALAMET_BATTLE_GLYPH: &str = "Choose target creature you control and target creature you don't control. If the creature you control entered this turn, put a +1/+1 counter on it. Then those creatures fight each other.";
     const BANISHING_STROKE: &str = "Put target artifact, creature, or enchantment on the bottom of its owner's library.\nMiracle {W} (You may cast this card for its miracle cost when you draw it if it's the first card you drew this turn.)";
     const PLAN_FOR_ALL_OUTCOMES: &str = "When this enchantment enters, the owner of up to one other target nonland permanent puts it on their choice of the top or bottom of their library.\nWhenever you cast your first noncreature spell each turn, empower Jace 1. (Put a loyalty counter on a Jace token you control. If you don't control one, first create a blue Jace planeswalker token with \"[−1]: Surveil 1\" and \"[−3]: Draw a card.\")";
@@ -1436,6 +1439,38 @@ mod tests {
             [SlotReading::Helps, SlotReading::Hurts]
         );
         assert_eq!(submit(vec![object(own)]), [SlotReading::Unread]);
+    }
+
+    /// CR 609.7a: the first target's damage is prevented, the second target is protected.
+    #[test]
+    fn azorius_ploy_is_read_by_slot() {
+        let mut sc = board(2);
+        let own = sc.add_creature(P0, "Rumbling Baloth", 4, 4).id();
+        let opposing = sc.add_creature(P1, "Grizzly Bears", 2, 2).id();
+        let ploy = instant(
+            &mut sc,
+            "Azorius Ploy",
+            AZORIUS_PLOY,
+            cost(
+                1,
+                &[
+                    ManaCostShard::White,
+                    ManaCostShard::White,
+                    ManaCostShard::Blue,
+                ],
+            ),
+        );
+        let state = cast(sc, ploy);
+        assert_eq!(reading(&state, &object(opposing)), SlotReading::Hurts);
+
+        let mut runner = GameRunner::from_state(state);
+        runner
+            .act(GameAction::ChooseTarget {
+                target: Some(object(opposing)),
+            })
+            .expect("choose the creature that deals no damage");
+        let state = to_target_prompt(runner);
+        assert_eq!(reading(&state, &object(own)), SlotReading::Helps);
     }
 
     /// Both creatures fight, which no single slot shows.

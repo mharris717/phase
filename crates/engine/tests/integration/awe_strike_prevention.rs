@@ -220,7 +220,7 @@ fn awe_strike_zero_damage_event_does_not_consume_shield_or_fire_rider() {
     );
 }
 
-/// CR 609.7a + CR 609.7b: the shield binds to the CHOSEN creature only — a
+/// CR 609.7a: the shield binds to the CHOSEN creature only — a
 /// different source's damage goes through untouched, and the shield survives.
 #[test]
 fn awe_strike_shield_binds_to_chosen_creature_only() {

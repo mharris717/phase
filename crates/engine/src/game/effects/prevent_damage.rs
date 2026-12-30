@@ -45,8 +45,8 @@ pub(crate) fn resolve_source_filter(
     match filter {
         // CR 609.7a: a redirection's targeted source is captured into a
         // SpecificObject shield, so the shield outlives the source's zone. The
-        // slot is resolved from
-        // the chain root (CR 608.2c), not the node's locally-propagated targets.
+        // slot is resolved from the chain root (CR 608.2c), not the node's
+        // locally-propagated targets.
         // CR 608.2b + CR 400.7: a slot whose target was illegal as the ability
         // resolved, or whose object left and returned, captures no source.
         TargetFilter::ParentTargetSlot { index } => {

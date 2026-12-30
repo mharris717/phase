@@ -21,9 +21,9 @@
 //!      slot beside the one declared target (the damage source).
 //!
 //! CR 603.3d: the trigger's target is chosen as it is put on the stack.
-//! CR 609.7a: the chosen creature is the captured damage source. CR 615.8: only that source's next damage
-//! instance is prevented. CR 615.5: "prevented this way" reads the prevented
-//! amount. CR 511.2: "this combat" effects end at end of combat. CR 510.2:
+//! CR 609.7a: the chosen creature is the captured damage source. CR 615.8: only
+//! that source's next damage instance is prevented. CR 615.5: "prevented this
+//! way" reads the prevented amount. CR 511.2: "this combat" effects end at end of combat. CR 510.2:
 //! combat damage is dealt simultaneously. CR 120.1: the player recipient
 //! domain. CR 115.10a: the recipient scope is not a target. CR 113.7a +
 //! CR 611.2a: the shield is independent of Ria once created. CR 111.2: the
