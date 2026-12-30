@@ -7274,18 +7274,24 @@ fn rebind_triggering_source_to_parent_target(ability: &mut AbilityDefinition) {
     }
 }
 
-/// CR 603.7b: Split a delayed "When/Whenever <event> this turn, <body>" head at its
-/// effect boundary, returning the event text before the stated duration and the body.
-pub(super) fn parse_delayed_this_turn_head(tp: TextPair<'_>) -> Option<(&str, &str)> {
+/// CR 603.1: Split a delayed "When/Whenever <event>, <body>" clause at its effect
+/// boundary into the event and the rest, which starts at the comma.
+fn split_delayed_event_head(lower: &str) -> Option<(&str, &str)> {
     let (head, _) = terminated(
         alt((tag::<_, _, OracleError<'_>>("whenever"), tag("when"))),
         space1,
     )
-    .parse(tp.lower)
+    .parse(lower)
     .ok()?;
     let boundary = super::oracle_trigger::find_effect_boundary(head)?;
-    let comma = tp.lower.len() - head.len() + boundary;
-    let head = &head[..boundary];
+    Some(head.split_at(boundary))
+}
+
+/// CR 603.7b: Split a delayed "When/Whenever <event> this turn, <body>" head at its
+/// effect boundary, returning the event text before the stated duration and the body.
+pub(super) fn parse_delayed_this_turn_head(tp: TextPair<'_>) -> Option<(&str, &str)> {
+    let (head, rest) = split_delayed_event_head(tp.lower)?;
+    let comma = tp.lower.len() - rest.len();
     let window = nom_primitives::scan_at_word_boundaries(head, |input| {
         recognize(all_consuming(pair(
             tag("this"),
@@ -22326,9 +22332,10 @@ enum EnchantGrantShape {
 ///   `target: ParentTarget` binds to the creature via `.targets` propagation
 ///   (CR 701.3a: the Aura attaches to the reanimated creature — the #4767 bug).
 /// * `CreateDelayedTrigger` likewise keeps `SelfRef` (never rebound) so the
-///   leaves-battlefield condition watches the Aura, and its `Sacrifice { ParentTarget }`
-///   snapshots the creature at delayed-trigger creation time (CR 701.21a /
-///   CR 603.7c: "that creature's controller sacrifices it").
+///   leaves-battlefield condition watches the Aura, and its `Sacrifice` snapshots the
+///   creature (`ParentTarget`) at delayed-trigger creation time and names that creature's
+///   controller as the actor (CR 701.21a / CR 603.7c: "that creature's controller
+///   sacrifices it").
 fn build_aura_attach_clause(
     tap_state: crate::types::zones::EtbTapState,
     shape: EnchantGrantShape,
@@ -22336,12 +22343,14 @@ fn build_aura_attach_clause(
     kind: AbilityKind,
 ) -> ParsedEffectClause {
     // CR 701.21a + CR 603.7c: "When ~ leaves the battlefield, that creature's
-    // controller sacrifices it." — delayed leaves-battlefield sacrifice of the
-    // reanimated creature (ParentTarget, snapshotted at creation).
+    // controller sacrifices it." The reanimated creature (ParentTarget, snapshotted at
+    // creation) is sacrificed by its own controller, whoever that is by then.
+    let mut reanimated = TargetFilter::ParentTarget;
+    bind_sacrifice_actor(&mut reanimated, ControllerRef::ParentTargetController);
     let sacrifice = AbilityDefinition::new(
         kind,
         Effect::Sacrifice {
-            target: TargetFilter::ParentTarget,
+            target: reanimated,
             count: QuantityExpr::Fixed { value: 1 }.into(),
             min_count: 0,
         },
@@ -62789,16 +62798,23 @@ fn parse_effect_chain_ir_body(
         // a pronoun in the continuation names THAT target ("tap target creature an opponent
         // controls and put a stun counter on it": Snaremaster Sprite, Stunning Shot), so the
         // rewrites below, which retarget the head, read the head's own text. A head that
-        // announces no target keeps the whole clause: a delayed trigger records empty head
-        // words, and its body's pronoun is still the announced creature ("Whenever you attack
-        // this turn, Jaya deals damage equal to the number of attacking creatures to that
-        // creature": Jaya, Fiery Negotiator).
+        // announces no target keeps the whole clause, or for a delayed trigger its payload,
+        // whose pronoun is still the announced creature ("Whenever you attack this turn, Jaya
+        // deals damage equal to the number of attacking creatures to that creature": Jaya,
+        // Fiery Negotiator).
         // CR 601.2c + CR 702.174m: so does a head done only if an additional cost was paid
         // ("If the gift was promised, tap target creature an opponent controls and put a
         // stun counter on it": Mind Spiral). The spell needs that target only then, but the
         // engine asks for it either way, so a typed head would ask a cast without the gift
         // for a creature.
         let gate = condition.as_ref().or(clause.condition.as_ref());
+        // CR 608.2c + CR 603.1: a delayed trigger's event only says what to watch, so its
+        // "that creature" never names the payload's object ("When that creature leaves the
+        // battlefield this turn, sacrifice this creature": Heart Wolf).
+        let delayed_payload = matches!(clause.effect, Effect::CreateDelayedTrigger { .. })
+            .then(|| split_delayed_event_head(&where_x_lower))
+            .flatten()
+            .map(|(_, payload)| payload);
         let recipient_text = clause
             .head_text
             .as_deref()
@@ -62806,6 +62822,7 @@ fn parse_effect_chain_ir_body(
                 explicit_typed_target_clause(&clause.effect, head)
                     && !matches!(gate, Some(AbilityCondition::AdditionalCostPaid { .. }))
             })
+            .or(delayed_payload)
             .unwrap_or(where_x_lower.as_str());
         // CR 608.2c: a block-history clause's partner belongs to a population. It never
         // names this clause's recipient, or Ride Down's grant would bind to the creature it

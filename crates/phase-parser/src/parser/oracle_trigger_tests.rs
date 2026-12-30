@@ -40968,7 +40968,8 @@ fn assert_reanimator_chain(oracle: &str, card_name: &str, expect_tapped: bool) {
         "{card_name}: attach host"
     );
 
-    // Node 4: CreateDelayedTrigger — WhenLeavesPlayFiltered{SelfRef} -> Sacrifice{ParentTarget}.
+    // Node 4: CreateDelayedTrigger — WhenLeavesPlayFiltered{SelfRef} -> Sacrifice{ParentTarget,
+    // by its controller}.
     let delayed = attach
         .sub_ability
         .as_deref()
@@ -41004,10 +41005,18 @@ fn assert_reanimator_chain(oracle: &str, card_name: &str, expect_tapped: bool) {
     else {
         panic!("{card_name}: expected Sacrifice, got {:?}", effect.effect);
     };
+    // CR 701.21a: "that creature's controller sacrifices it" names its actor.
     assert_eq!(
         *target,
-        TargetFilter::ParentTarget,
-        "{card_name}: sacrifice targets the creature"
+        TargetFilter::And {
+            filters: vec![
+                TargetFilter::ParentTarget,
+                TargetFilter::Typed(
+                    TypedFilter::permanent().controller(ControllerRef::ParentTargetController)
+                ),
+            ],
+        },
+        "{card_name}: its controller sacrifices the creature"
     );
     assert_eq!(
         *count,
@@ -41192,7 +41201,8 @@ fn reanimator_aura_grant_etb_lowers_to_grant_chain() {
     assert_eq!(*attachment, TargetFilter::SelfRef, "attach attachment");
     assert_eq!(*target, TargetFilter::ParentTarget, "attach host");
 
-    // Node 4: CreateDelayedTrigger — WhenLeavesPlayFiltered{SelfRef} -> Sacrifice{ParentTarget}.
+    // Node 4: CreateDelayedTrigger — WhenLeavesPlayFiltered{SelfRef} -> Sacrifice{ParentTarget,
+    // by its controller}.
     let delayed = attach
         .sub_ability
         .as_deref()
@@ -41214,10 +41224,18 @@ fn reanimator_aura_grant_etb_lowers_to_grant_chain() {
     let Effect::Sacrifice { target, .. } = effect.effect.as_ref() else {
         panic!("expected Sacrifice, got {:?}", effect.effect);
     };
+    // CR 701.21a: "that creature's controller sacrifices it" names its actor.
     assert_eq!(
         *target,
-        TargetFilter::ParentTarget,
-        "sacrifice targets the reanimated creature"
+        TargetFilter::And {
+            filters: vec![
+                TargetFilter::ParentTarget,
+                TargetFilter::Typed(
+                    TypedFilter::permanent().controller(ControllerRef::ParentTargetController)
+                ),
+            ],
+        },
+        "its controller sacrifices the reanimated creature"
     );
     assert!(
         delayed.sub_ability.is_none(),

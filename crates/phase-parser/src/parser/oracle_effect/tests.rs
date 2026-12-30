@@ -36913,16 +36913,21 @@ fn self_departure_pin_preserves_demonstrative_and_disjunctive_cards() {
             ),
             "{name}: got condition {condition:?}"
         );
-        assert!(
-            matches!(
-                payload.effect.as_ref(),
-                Effect::Sacrifice {
-                    target: TargetFilter::ParentTarget,
-                    ..
-                }
-            ),
-            "{name}: got payload {:?}",
-            payload.effect
+        let Effect::Sacrifice { target, .. } = payload.effect.as_ref() else {
+            panic!("{name}: got payload {:?}", payload.effect);
+        };
+        // CR 701.21a: "that creature's controller sacrifices it" names its actor.
+        assert_eq!(
+            *target,
+            TargetFilter::And {
+                filters: vec![
+                    TargetFilter::ParentTarget,
+                    TargetFilter::Typed(
+                        TypedFilter::permanent().controller(ControllerRef::ParentTargetController)
+                    ),
+                ],
+            },
+            "{name}"
         );
     }
 
@@ -37022,6 +37027,83 @@ fn self_departure_pin_preserves_demonstrative_and_disjunctive_cards() {
             }
         ),
         "Tawnos's Coffin: got payload {:?}",
+        payload.effect
+    );
+}
+
+const HEART_WOLF: &str = "First strike\n{T}: Target Dwarf creature gets +2/+0 and gains first strike until end of turn. When that creature leaves the battlefield this turn, sacrifice this creature. Activate only during combat.";
+
+const KJELDORAN_ELITE_GUARD: &str = "{T}: Target creature gets +2/+2 until end of turn. When that creature leaves the battlefield this turn, sacrifice this creature. Activate only during combat.";
+
+const KJELDORAN_GUARD: &str = "{T}: Target creature gets +1/+1 until end of turn. When that creature leaves the battlefield this turn, sacrifice this creature. Activate only during combat and only if defending player controls no snow lands.";
+
+const RUNESWORD: &str = "{3}, {T}: Target attacking creature gets +2/+0 until end of turn. When that creature leaves the battlefield this turn, sacrifice this artifact. If the creature deals damage to a creature this turn, the creature dealt damage can't be regenerated this turn. If a creature dealt damage by the targeted creature would die this turn, exile that creature instead.";
+
+const ACIDIC_DAGGER: &str = "{4}, {T}: Whenever target creature deals combat damage to a non-Wall creature this turn, destroy that non-Wall creature. When the targeted creature leaves the battlefield this turn, sacrifice this artifact. Activate only before blockers are declared.";
+
+const SANDALS_OF_ABDALLAH: &str = "{2}, {T}: Target creature gains islandwalk until end of turn. When that creature dies this turn, destroy this artifact. (A creature with islandwalk can't be blocked as long as defending player controls an Island.)";
+
+const INITIATE_OF_BLOOD: &str = "{T}: This creature deals 1 damage to target creature that was dealt damage this turn. When that creature dies this turn, flip this creature.";
+
+const BURN_AWAY: &str = "Burn Away deals 6 damage to target creature. When that creature dies this turn, exile its controller's graveyard.";
+
+/// CR 608.2c + CR 603.1: a delayed trigger's event only says what to watch. "When that
+/// creature leaves the battlefield this turn, sacrifice this creature" sacrifices the
+/// source, whatever its verb or its printed name for the source.
+#[test]
+fn delayed_event_anaphor_leaves_the_payloads_own_object_alone() {
+    for (text, name, ty, verb) in [
+        (HEART_WOLF, "Heart Wolf", "Creature", "sacrifice"),
+        (
+            KJELDORAN_ELITE_GUARD,
+            "Kjeldoran Elite Guard",
+            "Creature",
+            "sacrifice",
+        ),
+        (KJELDORAN_GUARD, "Kjeldoran Guard", "Creature", "sacrifice"),
+        (RUNESWORD, "Runesword", "Artifact", "sacrifice"),
+        (ACIDIC_DAGGER, "Acidic Dagger", "Artifact", "sacrifice"),
+        (
+            SANDALS_OF_ABDALLAH,
+            "Sandals of Abdallah",
+            "Artifact",
+            "destroy",
+        ),
+        (INITIATE_OF_BLOOD, "Initiate of Blood", "Creature", "flip"),
+    ] {
+        let parsed = parse_named_face(text, name, &[ty]);
+        let triggers = parsed_delayed_triggers(&parsed);
+        // Acidic Dagger prints another delayed trigger first.
+        let (_, payload) = triggers
+            .last()
+            .unwrap_or_else(|| panic!("{name}: no delayed trigger"));
+        let (read, target) = match payload.effect.as_ref() {
+            Effect::Sacrifice { target, .. } => ("sacrifice", target),
+            Effect::Destroy { target, .. } => ("destroy", target),
+            Effect::FlipPermanent { target } => ("flip", target),
+            other => panic!("{name}: got payload {other:?}"),
+        };
+        assert_eq!((read, target), (verb, &TargetFilter::SelfRef), "{name}");
+    }
+}
+
+/// CR 400.12 + CR 608.2c: "exile its controller's graveyard" is every card in the
+/// graveyard of the player who controlled the watched creature.
+#[test]
+fn burn_away_exiles_the_whole_graveyard_of_the_creatures_controller() {
+    let parsed = parse_named_face(BURN_AWAY, "Burn Away", &["Instant"]);
+    let (_, payload) = sole_delayed_trigger(&parsed, "Burn Away");
+    assert!(
+        matches!(
+            payload.effect.as_ref(),
+            Effect::ChangeZoneAll {
+                origin: Some(Zone::Graveyard),
+                destination: Zone::Exile,
+                target: TargetFilter::ParentTargetController,
+                ..
+            }
+        ),
+        "got payload {:?}",
         payload.effect
     );
 }

@@ -1042,12 +1042,11 @@ pub(super) fn resolve_with_occurrence(
     // carve-out intends.
     //
     // Anaphoric shapes are excluded deliberately: `ParentTarget` /
-    // `ParentTargetSlot` are explicit back-references (Animate Dead's "that
-    // creature's controller sacrifices it") carrying bespoke downstream
-    // handling — the stale-slot no-op directly above, and the controller
-    // exemption further below that lets the OBJECT'S OWN controller do the
-    // sacrificing. Routing an emptied anaphoric set into the untargeted pool
-    // would instead make the ABILITY'S controller sacrifice an arbitrary
+    // `ParentTargetSlot` are explicit back-references (Phantasmal Mount's
+    // "sacrifice that creature") carrying bespoke downstream
+    // handling — the stale-slot no-op directly above, and the choice of the
+    // instructed player further below. Routing an emptied anaphoric set into the
+    // untargeted pool would instead make the ABILITY'S controller sacrifice an arbitrary
     // creature of their own, which CR 701.21a does not sanction.
     //
     // `CostPaidObject` is excluded for the same reason, and its exclusion is
@@ -1248,17 +1247,16 @@ pub(super) fn resolve_with_occurrence(
         //    Opponent, TargetPlayer, ScopedPlayer), resolve that authorized player scope.
         //    This includes a conjoined parent reference, whose actor leg names the
         //    printed sacrificer even when a trigger stamped another scoped player.
-        // 2. For ParentTarget / ParentTargetSlot (e.g. Slow Motion or Animate Dead):
+        // 2. For ParentTarget / ParentTargetSlot (e.g. Slow Motion or Phantasmal Mount):
         //    - If the ability carries an explicit scoped player from an upkeep/phase trigger
         //      (e.g. Slow Motion's "At the beginning of the upkeep of enchanted creature's controller,
         //      that player sacrifices that creature"), that specific player was instructed to sacrifice.
         //      If that player no longer controls the permanent at resolution time, CR 701.21a prohibits
         //      them from sacrificing it, and no other player was instructed to do so.
-        //    - A phase-delayed "Sacrifice it" (e.g. Arms Race) is an implicit "you" (CR 109.5):
-        //      `delayed_trigger::resolve` stamps the delayed ability's controller as the scoped player,
-        //      so the same rule applies.
-        //    - If no scoped player is present (e.g. Animate Dead's leaves-battlefield delayed trigger:
-        //      "that creature's controller sacrifices it"), the permanent's current controller is instructed.
+        //    - A delayed "sacrifice it" (e.g. Arms Race, Phantasmal Mount) is an implicit "you"
+        //      (CR 109.5): `delayed_trigger::resolve` stamps the delayed ability's controller as
+        //      the scoped player, so the same rule applies.
+        //    - If no scoped player is present, the permanent's current controller is instructed.
         // 3. For all other filters, including their implicit "you" instructions (e.g. Breath of Fury's
         //    TriggeringSource, SelfRef, CostPaidObject), CR 109.5 binds the instruction to
         //    ability.controller regardless of any event-context scoped player (e.g. a damaged player

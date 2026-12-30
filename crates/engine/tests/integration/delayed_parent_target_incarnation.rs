@@ -41,6 +41,8 @@ const GORYOS_VENGEANCE: &str = "Return target legendary creature card from your 
 const EPHEMERATE: &str =
     "Exile target creature you control, then return it to the battlefield under its owner's control.";
 
+const CLOUDSHIFT: &str = "Exile target creature you control, then return that card to the battlefield under your control.";
+
 const SAFFI_ERIKSDOTTER: &str = "Sacrifice Saffi Eriksdotter: When target creature is put into your graveyard this turn, return that card to the battlefield.";
 
 const LAGRELLA: &str = "When Lagrella enters, exile any number of other target creatures controlled by different players until Lagrella leaves the battlefield. When an exiled card enters under your control this way, put two +1/+1 counters on it.";
@@ -702,9 +704,9 @@ fn exercise_initiate_of_blood_watch(late: bool) {
     if late {
         assert!(!runner.state().objects[&source].flipped);
     } else {
-        // The delayed flip's source operand is tracked in
-        // confirmed-misparses.toml: "initiate of blood" / wrong_object.
         resolve_single_death_watcher(&mut runner, source);
+        // CR 710.1a + CR 608.2c: "flip this creature" flips the Initiate, not the creature that died.
+        assert!(runner.state().objects[&source].flipped);
     }
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
@@ -823,8 +825,12 @@ fn burn_away_fires_its_death_watcher_this_turn() {
         .add_creature(P1, "Announced creature", 7, 7)
         .controlled_by(P0)
         .id();
-    scenario.add_land_to_graveyard(P1, "Owner's graveyard card");
-    scenario.add_land_to_graveyard(P0, "Controller's graveyard card");
+    let owners_card = scenario
+        .add_land_to_graveyard(P1, "Owner's graveyard card")
+        .id();
+    let controllers_card = scenario
+        .add_land_to_graveyard(P0, "Controller's graveyard card")
+        .id();
     let oracle = "Burn Away deals 6 damage to target creature. When that creature dies this turn, exile its controller's graveyard.";
     let (name, _) = oracle
         .split_once(" deals ")
@@ -857,8 +863,13 @@ fn burn_away_fires_its_death_watcher_this_turn() {
     ));
     resolve_watched_death(&mut runner, removal, victim);
     assert_eq!(runner.state().objects[&victim].zone, Zone::Graveyard);
-    // The graveyard exile payload is tracked in confirmed-misparses.toml: "burn away" / wrong_object.
     resolve_single_death_watcher(&mut runner, spell);
+    // CR 608.2h + CR 400.12: "its controller's graveyard" is every card in the graveyard
+    // of the player who controlled the creature as it died, and nothing in its owner's.
+    let zone = |object: ObjectId| runner.state().objects[&object].zone;
+    assert_eq!(zone(controllers_card), Zone::Exile);
+    assert_eq!(zone(owners_card), Zone::Graveyard);
+    assert_eq!(zone(victim), Zone::Graveyard);
     assert!(runner.state().stack.is_empty());
     assert!(matches!(
         runner.state().waiting_for,
@@ -2454,6 +2465,83 @@ fn t_z4_lagrella_counters_own_returned_card() {
             .unwrap_or(0),
         2,
         "an eligible tracked card returning under P0's control gets two counters"
+    );
+}
+
+/// CR 610.3b + CR 608.2c: Lagrella left before her trigger resolved, so it exiled
+/// nothing, and no later arrival of the creature it targeted is "an exiled card".
+#[test]
+fn lagrella_that_left_early_watches_no_card() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.with_mana_pool(P0, mana(12));
+    let lagrella = scenario
+        .add_creature_to_hand_from_oracle(P0, "Lagrella, the Magpie", 2, 3, LAGRELLA)
+        .as_legendary()
+        .id();
+    let own = scenario.add_creature(P0, "Own Bear", 2, 2).id();
+    let removal = scenario
+        .add_spell_to_hand_from_oracle(P0, "Murder", true, DESTROY_TARGET_CREATURE)
+        .id();
+    let cloudshift = scenario
+        .add_spell_to_hand_from_oracle(P0, "Cloudshift", true, CLOUDSHIFT)
+        .id();
+    let mut runner = scenario.build();
+    let card_id = runner.state().objects[&lagrella].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: lagrella,
+            card_id,
+            targets: vec![],
+            payment_mode: engine::types::game_state::CastPaymentMode::Auto,
+        })
+        .expect("cast Lagrella");
+    runner.advance_until_stack_empty();
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::TriggerTargetSelection { .. }
+        ),
+        "reach-guard: Lagrella's trigger asks for its targets"
+    );
+    runner
+        .act(GameAction::ChooseTarget {
+            target: Some(TargetRef::Object(own)),
+        })
+        .expect("target the creature P0 controls");
+    assert_eq!(
+        runner.state().stack.len(),
+        1,
+        "reach-guard: the trigger waits on the stack"
+    );
+
+    let removed = runner.cast(removal).target_object(lagrella).resolve();
+    assert_eq!(removed.zone_of(lagrella), Zone::Graveyard);
+    assert_eq!(
+        removed.zone_of(own),
+        Zone::Battlefield,
+        "reach-guard: the trigger exiled nothing"
+    );
+    assert!(runner.state().stack.is_empty());
+    assert_eq!(
+        runner.state().delayed_triggers.len(),
+        1,
+        "reach-guard: the watcher was created"
+    );
+
+    let before = runner.state().objects[&own].incarnation;
+    runner.cast(cloudshift).target_object(own).resolve();
+    let returned = &runner.state().objects[&own];
+    assert_eq!(returned.zone, Zone::Battlefield);
+    assert_ne!(returned.incarnation, before, "reach-guard: it was blinked");
+    assert_eq!(
+        returned
+            .counters(Reader::Outside)
+            .get(&engine::types::counter::CounterType::Plus1Plus1)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "Cloudshift's return is no arrival of a card Lagrella exiled"
     );
 }
 

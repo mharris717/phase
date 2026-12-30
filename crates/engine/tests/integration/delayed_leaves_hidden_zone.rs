@@ -12,6 +12,7 @@
 //! over-wide claim hid: a delayed "is put into a graveyard" (Duskmantle
 //! Guildmage) and "enters" (First Day of Class) watcher.
 
+use engine::game::combat::AttackTarget;
 use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
@@ -34,6 +35,14 @@ const P2: PlayerId = PlayerId(2);
 const TRITON_SHORESTALKER: &str = "This creature can't be blocked.";
 /// Verbatim Oracle text; the card is not in the integration card fixture.
 const DRAUGR_NECROMANCER: &str = "If a nontoken creature an opponent controls would die, exile that card with an ice counter on it instead.\nYou may cast spells from among cards in exile your opponents own with ice counters on them, and you may spend mana from snow sources as though it were mana of any color to cast those spells.";
+/// Verbatim Oracle texts; the cards are not in the integration card fixture.
+const DWARVEN_GRUNT: &str =
+    "Mountainwalk (This creature can't be blocked as long as defending player controls a Mountain.)";
+const HEART_WOLF: &str = "First strike\n{T}: Target Dwarf creature gets +2/+0 and gains first strike until end of turn. When that creature leaves the battlefield this turn, sacrifice this creature. Activate only during combat.";
+const KJELDORAN_ELITE_GUARD: &str = "{T}: Target creature gets +2/+2 until end of turn. When that creature leaves the battlefield this turn, sacrifice this creature. Activate only during combat.";
+const SANDALS_OF_ABDALLAH: &str = "{2}, {T}: Target creature gains islandwalk until end of turn. When that creature dies this turn, destroy this artifact. (A creature with islandwalk can't be blocked as long as defending player controls an Island.)";
+/// Verbatim Oracle text, for a copy that costs no mana; the fixture's Unsummon costs {U}.
+const UNSUMMON: &str = "Return target creature to its owner's hand.";
 const COMMAND: &str = "command zone";
 const DESTINATION: &str = "Put into";
 
@@ -198,6 +207,21 @@ fn activate_at(runner: &mut GameRunner, source: ObjectId, index: usize, target: 
     drive(runner, &Answers::default(), &mut Run::default());
 }
 
+/// P0 passes priority and P1 takes `target` with Ray of Command.
+fn steal(runner: &mut GameRunner, ray_of_command: ObjectId, target: ObjectId) {
+    runner.pass_holding_team().expect("P0 passes");
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P1),
+        "reach-guard: P1 holds priority"
+    );
+    cast_at(runner, ray_of_command, target);
+    assert_eq!(
+        runner.state().objects[&target].controller,
+        P1,
+        "reach-guard: P1 took it"
+    );
+}
+
 fn zone(runner: &GameRunner, object: ObjectId) -> Zone {
     runner.state().objects[&object].zone
 }
@@ -219,6 +243,12 @@ struct Mount {
 /// Phantasmal Mount activated on a 1/1, with `spells` in P0's hand and a second
 /// creature nobody watches.
 fn mount_board(spells: &[&str]) -> Mount {
+    let spells: Vec<_> = spells.iter().map(|name| (P0, *name)).collect();
+    mount_board_with(&spells)
+}
+
+/// [`mount_board`], with each spell in the named player's hand.
+fn mount_board_with(spells: &[(PlayerId, &str)]) -> Mount {
     let mut scenario = scenario(2);
     let mount = card(&mut scenario, P0, "Phantasmal Mount", Zone::Battlefield);
     let rider = scenario
@@ -227,7 +257,7 @@ fn mount_board(spells: &[&str]) -> Mount {
     let other = card(&mut scenario, P0, "Grizzly Bears", Zone::Battlefield);
     let spells = spells
         .iter()
-        .map(|name| card(&mut scenario, P0, name, Zone::Hand))
+        .map(|(player, name)| card(&mut scenario, *player, name, Zone::Hand))
         .collect();
     let mut runner = scenario.build();
     activate_at(&mut runner, mount, 0, rider);
@@ -281,6 +311,21 @@ fn returning_the_mount_sacrifices_the_creature() {
     cast_at(&mut board.runner, board.spells[0], board.mount);
     assert_eq!(zone(&board.runner, board.mount), Zone::Hand, "reach-guard");
     assert_eq!(zone(&board.runner, board.rider), Zone::Graveyard);
+}
+
+/// CR 701.21a + CR 109.5: "sacrifice that creature" is told to the Mount's
+/// controller, who can't sacrifice a creature another player controls by then.
+#[test]
+fn returning_the_mount_spares_a_creature_an_opponent_took() {
+    let mut board = mount_board_with(&[(P1, "Ray of Command"), (P0, "Boomerang")]);
+    steal(&mut board.runner, board.spells[0], board.rider);
+
+    let run = cast_at(&mut board.runner, board.spells[1], board.mount);
+
+    assert_eq!(zone(&board.runner, board.mount), Zone::Hand, "reach-guard");
+    assert_eq!(zone(&board.runner, board.rider), Zone::Battlefield);
+    assert_eq!(board.runner.state().objects[&board.rider].controller, P1);
+    assert_eq!(run.triggers_from(board.mount), 1, "reach-guard: it fired");
 }
 
 /// CR 603.7c: both watched objects are in a hand when the triggers resolve, so
@@ -342,6 +387,134 @@ fn a_second_departure_does_not_fire_the_clause_again() {
     run.triggered.extend(second.triggered);
     // One per clause: "that creature" left, then the Mount left.
     assert_eq!(run.triggers_from(board.mount), 2);
+}
+
+// ---------------------------------------------------------------- "that creature" watched, "this" paid
+
+/// Heart Wolf activated in combat on Dwarven Grunt, with two Unsummons in P0's hand.
+#[test]
+fn heart_wolf_is_sacrificed_only_when_the_chosen_dwarf_leaves() {
+    let mut scenario = scenario(2);
+    scenario.at_phase(Phase::BeginCombat);
+    let wolf = scenario
+        .add_creature_from_oracle(P0, "Heart Wolf", 2, 2, HEART_WOLF)
+        .id();
+    let grunt = scenario
+        .add_creature_from_oracle(P0, "Dwarven Grunt", 1, 1, DWARVEN_GRUNT)
+        .with_subtypes(vec!["Dwarf"])
+        .id();
+    let bears = card(&mut scenario, P0, "Grizzly Bears", Zone::Battlefield);
+    let [first, second] = [(); 2].map(|()| card(&mut scenario, P0, "Unsummon", Zone::Hand));
+    let mut runner = scenario.build();
+    activate_at(&mut runner, wolf, 0, grunt);
+    assert_eq!(delayed(&runner), 1, "reach-guard");
+
+    cast_at(&mut runner, first, bears);
+    assert_eq!(zone(&runner, bears), Zone::Hand, "reach-guard");
+    assert_eq!(zone(&runner, wolf), Zone::Battlefield);
+    assert_eq!(delayed(&runner), 1);
+
+    cast_at(&mut runner, second, grunt);
+    assert_eq!(zone(&runner, grunt), Zone::Hand, "reach-guard");
+    assert_eq!(zone(&runner, wolf), Zone::Graveyard);
+}
+
+/// CR 603.7c: "that creature" is the Dwarf this ability chose, not the cards Act on
+/// Impulse exiled earlier in the turn.
+#[test]
+fn heart_wolf_watches_its_dwarf_after_an_earlier_spell_moved_cards() {
+    let mut scenario = scenario(2);
+    let wolf = scenario
+        .add_creature_from_oracle(P0, "Heart Wolf", 2, 2, HEART_WOLF)
+        .id();
+    let grunt = scenario
+        .add_creature_from_oracle(P0, "Dwarven Grunt", 1, 1, DWARVEN_GRUNT)
+        .with_subtypes(vec!["Dwarf"])
+        .id();
+    let impulse = card(&mut scenario, P0, "Act on Impulse", Zone::Hand);
+    // Mana empties before combat (CR 500.5), so this one is free.
+    let unsummon = scenario
+        .add_spell_to_hand_from_oracle(P0, "Unsummon", true, UNSUMMON)
+        .id();
+    let mut runner = scenario.build();
+    cast_with(&mut runner, impulse, None, &Answers::default());
+    assert!(
+        runner
+            .state()
+            .tracked_object_sets
+            .values()
+            .any(|objects| !objects.is_empty()),
+        "reach-guard: an earlier resolution published its cards"
+    );
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[(grunt, AttackTarget::Player(P1))])
+        .expect("the Grunt attacks");
+    activate_at(&mut runner, wolf, 0, grunt);
+    assert_eq!(delayed(&runner), 1, "reach-guard");
+    cast_at(&mut runner, unsummon, grunt);
+
+    assert_eq!(zone(&runner, grunt), Zone::Hand, "reach-guard");
+    assert_eq!(zone(&runner, wolf), Zone::Graveyard);
+}
+
+/// Kjeldoran Elite Guard activated in combat on P1's Grizzly Bears, with Ray of
+/// Command in P1's hand and Unsummon in P0's.
+fn elite_guard_board() -> (GameRunner, [ObjectId; 4]) {
+    let mut scenario = scenario(2);
+    scenario.at_phase(Phase::BeginCombat);
+    let guard = scenario
+        .add_creature_from_oracle(P0, "Kjeldoran Elite Guard", 2, 2, KJELDORAN_ELITE_GUARD)
+        .id();
+    let bears = card(&mut scenario, P1, "Grizzly Bears", Zone::Battlefield);
+    let ray = card(&mut scenario, P1, "Ray of Command", Zone::Hand);
+    let unsummon = card(&mut scenario, P0, "Unsummon", Zone::Hand);
+    let mut runner = scenario.build();
+    activate_at(&mut runner, guard, 0, bears);
+    assert_eq!(delayed(&runner), 1, "reach-guard");
+    (runner, [guard, bears, ray, unsummon])
+}
+
+#[test]
+fn elite_guard_is_sacrificed_when_an_opponents_creature_leaves() {
+    let (mut runner, [guard, bears, _, unsummon]) = elite_guard_board();
+    cast_at(&mut runner, unsummon, bears);
+    assert_eq!(zone(&runner, bears), Zone::Hand, "reach-guard");
+    assert_eq!(zone(&runner, guard), Zone::Graveyard);
+}
+
+/// CR 603.7e + CR 701.21a: the delayed trigger is still controlled by the player who
+/// activated the Guard, and that player can't sacrifice what an opponent took.
+#[test]
+fn elite_guard_an_opponent_took_is_not_sacrificed() {
+    let (mut runner, [guard, bears, ray, unsummon]) = elite_guard_board();
+    steal(&mut runner, ray, guard);
+
+    let run = cast_at(&mut runner, unsummon, bears);
+
+    assert_eq!(zone(&runner, bears), Zone::Hand, "reach-guard");
+    assert_eq!(run.triggers_from(guard), 1, "reach-guard: it fired");
+    assert_eq!(zone(&runner, guard), Zone::Battlefield);
+    assert_eq!(runner.state().objects[&guard].controller, P1);
+}
+
+#[test]
+fn sandals_of_abdallah_are_destroyed_when_the_creature_dies() {
+    let mut scenario = scenario(2);
+    let sandals = scenario
+        .add_artifact_from_oracle(P0, "Sandals of Abdallah", SANDALS_OF_ABDALLAH)
+        .id();
+    let bears = card(&mut scenario, P0, "Grizzly Bears", Zone::Battlefield);
+    let murder = card(&mut scenario, P0, "Murder", Zone::Hand);
+    let mut runner = scenario.build();
+    activate_at(&mut runner, sandals, 0, bears);
+    assert_eq!(delayed(&runner), 1, "reach-guard");
+
+    cast_at(&mut runner, murder, bears);
+
+    assert_eq!(zone(&runner, bears), Zone::Graveyard, "reach-guard");
+    assert_eq!(zone(&runner, sandals), Zone::Graveyard);
 }
 
 // ---------------------------------------------------------------- Self-watching cards

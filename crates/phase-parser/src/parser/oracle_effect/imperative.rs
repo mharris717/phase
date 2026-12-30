@@ -15435,7 +15435,11 @@ pub(super) fn parse_exile_ast(
     let mass_zone = starts_with_possessive(rest_lower, "", "graveyard")
         || starts_with_possessive(rest_lower, "", "library")
         || starts_with_possessive(rest_lower, "", "hand")
-        || starts_with_target_possessive_zone(rest_lower);
+        || starts_with_target_possessive_zone(rest_lower)
+        // CR 608.2c: "its" is the creature an earlier sentence named (Burn Away).
+        || tag::<_, _, OracleError<'_>>("its controller's graveyard")
+            .parse(rest_lower)
+            .is_ok();
     if mass_zone {
         let (target, _rem) =
             ctx.with_player_antecedents(|scoped| parse_target_with_ctx(rest_text, scoped));

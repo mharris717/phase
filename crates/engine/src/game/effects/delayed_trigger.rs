@@ -347,15 +347,16 @@ pub fn resolve(
     // Ineffable, Lagrella, Mechtitan Core — WhenLeavesPlayFiltered /
     // WhenEntersBattlefield) rewrite `ParentTarget` → `TrackedSet` first; the
     // contextual bind then sees `TrackedSet` and passes it through untouched.
-    // Single-target "that creature" cards (Scarblade's Malice class) register no
-    // tracked set, so `latest_tracked_set_id` is `None`, the tracked-set rewrite
-    // is skipped, and the contextual bind rewrites `ParentTarget` → the concrete
-    // chosen object. This ordering is mandatory: running the contextual bind
-    // first would pre-empt the tracked-set rewrite and break the "those cards"
-    // cards.
+    // Single-target "that creature" cards (Scarblade's Malice class) publish no
+    // members, so no set is bound, the tracked-set rewrite is skipped, and the
+    // contextual bind rewrites `ParentTarget` → the concrete chosen object. This
+    // ordering is mandatory: running the contextual bind first would pre-empt the
+    // tracked-set rewrite and break the "those cards" cards.
     // CR 603.7: Prefer the active nonempty resolution-chain set, then the latest
     // nonempty published set. An empty chain id (stale pre-choice publish) must
-    // not shadow a later nonempty set (Storm Herald delayed exile).
+    // not shadow a later nonempty set (Storm Herald delayed exile). A resolution
+    // that chose an object and published an empty set binds no set, except that an
+    // entry watcher binds the empty set (both below).
     // CR 608.2c + CR 603.7c: a payload that NAMES the published set (a plural
     // anaphor such as Golden Argosy's "Return them", emitted by the parser as a
     // `TrackedSet` reference) binds the creating resolution's OWN publication,
@@ -398,16 +399,35 @@ pub fn resolve(
             state
                 .chain_tracked_set_id
                 .or_else(|| crate::game::targeting::latest_tracked_set_id(state))
+        } else if matches!(
+            condition,
+            DelayedTriggerCondition::WhenEntersBattlefield { .. }
+        ) && state.chain_tracked_set_id.is_some()
+        {
+            // CR 608.2c: "when an exiled card enters ... this way" names what this
+            // resolution moved, nothing included (Lagrella left before her trigger
+            // resolved, CR 610.3b).
+            state.chain_tracked_set_id
         } else {
-            state
-                .chain_tracked_set_id
-                .filter(|id| {
-                    state
-                        .tracked_object_sets
-                        .get(id)
-                        .is_some_and(|objects| !objects.is_empty())
-                })
-                .or_else(|| crate::game::targeting::latest_tracked_set_id(state))
+            let published = state.chain_tracked_set_id;
+            let nonempty = published.filter(|id| {
+                state
+                    .tracked_object_sets
+                    .get(id)
+                    .is_some_and(|objects| !objects.is_empty())
+            });
+            let chose_object = ability
+                .targets
+                .iter()
+                .any(|target| matches!(target, TargetRef::Object(_)));
+            // CR 603.7c: this resolution published no set but chose an object, so "that
+            // creature" is the chosen object (Heart Wolf, Scarblade's Malice). An older
+            // set belongs to another resolution.
+            if nonempty.is_none() && published.is_some() && chose_object {
+                None
+            } else {
+                nonempty.or_else(|| crate::game::targeting::latest_tracked_set_id(state))
+            }
         }
     } else {
         None
@@ -1270,9 +1290,10 @@ pub fn resolve(
             ability.original_controller.unwrap_or(ability.controller),
         );
     }
-    // CR 109.5 + CR 701.21a: a phase-delayed "Sacrifice it" is told to this ability's
-    // controller, who can't sacrifice a permanent another player controls (Arms Race). The
-    // printed form "its controller sacrifices it" (Cauldron Dance) carries its own actor leg.
+    // CR 109.5 + CR 701.21a: a delayed "sacrifice it" is told to this ability's controller,
+    // who can't sacrifice a permanent another player controls (Arms Race, Phantasmal Mount).
+    // The printed form "its controller sacrifices it" (Cauldron Dance, Animate Dead) carries
+    // its own actor leg.
     let sacrifices_bare_parent = matches!(
         &delayed_ability.effect,
         Effect::Sacrifice {
@@ -1280,7 +1301,7 @@ pub fn resolve(
             ..
         }
     );
-    if creation_time_provenance && sacrifices_bare_parent {
+    if sacrifices_bare_parent {
         delayed_ability.scoped_player = Some(delayed_ability.controller);
     }
     // CR 603.7e: the delayed ability has the same source, so the same card.
