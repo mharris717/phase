@@ -16444,8 +16444,8 @@ fn seed_event_batch_pick(
     ability.target_incarnations = pins;
 }
 
-/// CR 603.6 + CR 608.2c + CR 702.184a/702.122/702.171: Zone-change and
-/// Stationed/VehicleCrewed/Saddled
+/// CR 603.6 + CR 608.2c + CR 702.184a/702.122/702.171: Zone-change,
+/// Stationed, VehicleCrewed, Saddled and crew/saddle payment
 /// triggers whose effect anaphorically binds `ParentTarget` ("that creature",
 /// "that Vehicle", "that Mount") inherit the event referent as propagated
 /// targets at stack-push time — mirroring `seed_batched_attack_parent_targets`

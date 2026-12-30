@@ -2511,7 +2511,7 @@ pub enum GameEvent {
     /// CR 702.122e: the crew ability resolved. `creatures` lists who paid for
     /// it, even if the original Vehicle is no longer present.
     VehicleCrewed {
-        /// Present only on success. Payer triggers use the separate source pin.
+        /// Present only on success. The separate source pin outlives it.
         vehicle_id: Option<ObjectId>,
         /// CR 400.7 + CR 702.26d: the Vehicle whose crew ability was activated.
         /// Only historical events may lack this evidence.
@@ -2533,7 +2533,7 @@ pub enum GameEvent {
     /// CR 702.171b + CR 702.171c: only a present permanent can become saddled.
     /// The payer list survives its absence. An effect-granted saddle has no payers.
     Saddled {
-        /// Present only on success. Payer triggers use the separate source pin.
+        /// Present only on success. The separate source pin outlives it.
         mount_id: Option<ObjectId>,
         /// CR 400.7 + CR 702.26d: the Mount that was saddled or whose saddle ability was activated.
         /// Only historical events may lack this evidence.

@@ -19897,6 +19897,17 @@ mod tests {
                 creature_id: vaulter,
             };
             assert!(match_saddles_or_crews(&paid, &trigger, &actor, &state));
+            // A crews-only or saddles-only trigger ignores the other keyword's cost.
+            let crews = make_trigger(TriggerMode::Crews);
+            let saddles = make_trigger(TriggerMode::Saddles);
+            assert_eq!(
+                match_crews(&paid, &crews, &actor, &state),
+                action == CrewAction::Crew
+            );
+            assert_eq!(
+                match_saddles(&paid, &saddles, &actor, &state),
+                action == CrewAction::Saddle
+            );
         }
         // CR 702.122e + CR 702.171b: only a present recipient gets its own trigger.
         for id in [Some(source), None] {
