@@ -3320,6 +3320,18 @@ fn cast_and_resolve_creature(runner: &mut GameRunner, object_id: ObjectId) {
             })
             .expect("choose normal casting variant");
     }
+    // CR 702.109a + CR 903.8: a commander with dash (Ragavan) is offered it from the
+    // command zone too. These tests cast for the mana cost.
+    if matches!(
+        runner.state().waiting_for,
+        WaitingFor::AlternativeCastChoice { .. }
+    ) {
+        runner
+            .act(GameAction::ChooseAlternativeCast {
+                choice: engine::types::actions::AlternativeCastDecision::Normal,
+            })
+            .expect("choose the printed cost");
+    }
     pass_both(runner);
     assert!(
         runner.state().stack.is_empty(),

@@ -11419,7 +11419,8 @@ fn casting_variant_candidates(
         .collect()
 }
 
-/// Hand-card alternative-cost casting candidates whose cost is paid INSTEAD of the
+/// Alternative-cost casting candidates of a card in the hand or command zone
+/// (`keyword_alternative_cost_zone`), whose cost is paid INSTEAD of the
 /// printed mana cost and that are announced one-per-keyword (Warp, Bestow, Mutate,
 /// Awaken, Cleave, Impending, More Than Meets the Eye, Prototype). Keyword presence plus
 /// each keyword's own legality gate (a bestow/mutate/awaken target, a parsed cleave set,
@@ -11427,14 +11428,14 @@ fn casting_variant_candidates(
 /// `casting_variant_choice_set` / `can_cast_prepared_now`.
 ///
 /// CR 118.9 + CR 601.2b: a player may announce an alternative cost whenever it is
-/// payable, so a hand card is a legal cast whenever any one of these routes is
+/// payable, so the card is a legal cast whenever any one of these routes is
 /// affordable, even if the printed cost is not (Impending 5 Overlords cost less than
 /// their printed cost, CR 702.176a). Called with no `Normal` entry for a card without a
 /// free-cast permission; `casting_candidates` adds `Normal` afterwards for Warp and
 /// whenever these join another alternative (granted Blitz, printed Evoke, ...), so the
 /// election keeps the printed-cost cast (CR 118.9b). Any other sole alternative stays
 /// the legacy Normal-vs-alternative prompt.
-fn hand_alternative_cost_keyword_candidates(
+fn alternative_cost_keyword_candidates(
     state: &GameState,
     player: PlayerId,
     object_id: ObjectId,
@@ -11445,7 +11446,10 @@ fn hand_alternative_cost_keyword_candidates(
 
     // CR 702.185a: Warp, printed or granted to cards in hand (Tannuk, Steadfast
     // Second). `instance_candidates` gives each distinct instance its own route.
-    if super::keywords::object_has_effective_keyword_kind(state, object_id, KeywordKind::Warp) {
+    // Warp alone names the hand ("cast this card from your hand").
+    if obj.zone == Zone::Hand
+        && super::keywords::object_has_effective_keyword_kind(state, object_id, KeywordKind::Warp)
+    {
         out.push(CastingVariant::Warp);
     }
     // CR 702.103a + CR 303.4a: Bestow — offered only when the bestow keyword
@@ -11751,12 +11755,11 @@ fn casting_candidates(
     // CR 702.173a: Freerunning is a static spell ability — the alt-cost
     // permission lives on the spell card (printed or granted via
     // `CastWithKeyword`) and only applies while the spell is in a castable
-    // zone. Today the only printed home for Freerunning is hand-castable
-    // spells (CR 601.2a default zone), so only the Zone::Hand branch surfaces
-    // it. The eligibility predicate ("a player was dealt combat damage this
-    // turn by an Assassin creature or commander you control") is read from
+    // zone (`keyword_alternative_cost_zone`). The eligibility predicate ("a
+    // player was dealt combat damage this turn by an Assassin creature or
+    // commander you control") is read from
     // the per-turn ledger maintained in `triggers::collect_pending_triggers`.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, Keyword::Freerunning(_)))
@@ -11767,11 +11770,11 @@ fn casting_candidates(
         candidates.push(CastingVariant::Freerunning);
     }
 
-    // CR 702.76a: Prowl — a hand alternative cost legal when a source the caster
+    // CR 702.76a: Prowl — an alternative cost legal when a source the caster
     // controlled dealt combat damage to a player this turn and, at that time, had
     // any of this spell's creature types. The per-turn creature-type ledger is
     // snapshot at damage time (`creature_types_dealt_combat_damage_this_turn`).
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, Keyword::Prowl(_)))
@@ -11780,13 +11783,13 @@ fn casting_candidates(
         candidates.push(CastingVariant::Prowl);
     }
 
-    // CR 702.117a: Surge — a hand alternative cost legal when the caster OR
+    // CR 702.117a: Surge — an alternative cost legal when the caster OR
     // one of their teammates (CR 810.5 doesn't share hand/casting resources,
     // but Surge's own text explicitly extends to teammates) has cast another
     // spell this turn. The surge spell isn't recorded in
     // `spells_cast_this_turn_by_player` yet at offer time, so any prior entry
     // for the caster or a teammate satisfies "another spell".
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, Keyword::Surge(_)))
@@ -11803,10 +11806,10 @@ fn casting_candidates(
     }
 
     // CR 702.74a + CR 118.9: Evoke is a static alternative cost usable from any
-    // zone the card can be cast from; surface it as a hand candidate so the gate
+    // zone the card can be cast from; surface it as a candidate so the gate
     // offers it when the printed cost is unaffordable. effective_spell_keywords
     // covers printed (obj.keywords) AND granted (CastWithKeyword) evoke.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Evoke(_)))
@@ -11815,10 +11818,10 @@ fn casting_candidates(
     }
 
     // CR 702.96a + CR 118.9: Overload is a static alternative cost. Surface it as
-    // a hand candidate so the gate offers it even when the printed cast has no legal
+    // a candidate so the gate offers it even when the printed cast has no legal
     // target (the overload mode requires none — CR 702.96b). effective_spell_keywords
     // covers printed (obj.keywords) AND granted (CastWithKeyword) overload.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Overload(_)))
@@ -11826,10 +11829,10 @@ fn casting_candidates(
         candidates.push(CastingVariant::Overload);
     }
 
-    // CR 702.119a-b + CR 118.9: Emerge is a hand-zone alternative cost that
+    // CR 702.119a-b + CR 118.9: Emerge is an alternative cost that
     // requires sacrificing its printed permanent quality and reducing the
     // emerge cost by that permanent's mana value.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Emerge(_)))
@@ -11837,11 +11840,11 @@ fn casting_candidates(
         candidates.push(CastingVariant::Emerge);
     }
 
-    // CR 702.109a: Dash is an opt-in alternative cost from hand; surface it as a
+    // CR 702.109a: Dash is an opt-in alternative cost; surface it as a
     // candidate so the gate offers it (and so it is reachable when the printed
     // cost is unaffordable). Read the *effective* spell keywords so a Dash cost
     // granted by a static (CR 604.1) is honored, not just printed Dash.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Dash(_)))
@@ -11857,15 +11860,15 @@ fn casting_candidates(
     // CR 702.152b: only one Blitz may be applied to a spell, so the dedup-by-kind
     // `effective_spell_keywords` is the correct (single-instance) collector here.
     //
-    // The zone gate here is HAND-ONLY, mirroring Bestow/Mutate/Warp. Blitz itself
-    // carries no zone restriction, but a graveyard blitz (Sabin, Master Monk /
-    // Tenacious Underdog: "You may cast this card from your graveyard using its
-    // blitz ability.") is its own candidate, one per permission that admits it
-    // (`graveyard_rider_candidates`, above), priced by the Blitz offer under that
-    // permission (`blitz_offer`). Pushing Blitz as
-    // a second candidate here would surface a spurious two-option prompt whose
-    // printed-cost option that permission never granted (CR 118.9a).
-    if obj.zone == Zone::Hand
+    // The graveyard is left out here. Blitz itself carries no zone restriction,
+    // but a graveyard blitz (Sabin, Master Monk / Tenacious Underdog: "You may
+    // cast this card from your graveyard using its blitz ability.") is its own
+    // candidate, one per permission that admits it (`graveyard_rider_candidates`,
+    // above), priced by the Blitz offer under that permission (`blitz_offer`).
+    // Pushing Blitz as a second candidate here would surface a spurious
+    // two-option prompt whose printed-cost option that permission never granted
+    // (CR 118.9a).
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Blitz(_)))
@@ -11873,12 +11876,12 @@ fn casting_candidates(
         candidates.push(CastingVariant::Blitz);
     }
 
-    // CR 702.137a: Spectacle is an opt-in alternative cost from hand, available
+    // CR 702.137a: Spectacle is an opt-in alternative cost, available
     // only if an opponent lost life this turn (a static ability functioning on
     // the stack). Surface the candidate only while that condition holds. Read
     // the *effective* spell keywords so a Spectacle cost granted by a static
     // (CR 604.1) is honored, not just printed Spectacle.
-    if obj.zone == Zone::Hand
+    if keyword_alternative_cost_zone(state, obj)
         && effective_spell_keywords(state, player, object_id)
             .iter()
             .any(|k| matches!(k, crate::types::keywords::Keyword::Spectacle(_)))
@@ -11912,8 +11915,11 @@ fn casting_candidates(
     // (CR 118.9a), not a chain of two-slot modals. Gate every push on that
     // permission being active: without it this block adds nothing, so every
     // no-permission board is byte-identical to prior behavior (containment).
-    if obj.zone == Zone::Hand {
-        if let Some(source) = unlimited_hand_cast_free_source(state, player, obj) {
+    if keyword_alternative_cost_zone(state, obj) {
+        let free_source = (obj.zone == Zone::Hand)
+            .then(|| unlimited_hand_cast_free_source(state, player, obj))
+            .flatten();
+        if let Some(source) = free_source {
             // CR 118.9: the effect-applied free alternative cost (X = 0 per
             // CR 107.3b, resolved by the NoCost prepare — no mana spent).
             candidates.push(CastingVariant::HandPermission {
@@ -11935,7 +11941,7 @@ fn casting_candidates(
                 candidates.push(CastingVariant::Normal);
             }
 
-            candidates.extend(hand_alternative_cost_keyword_candidates(
+            candidates.extend(alternative_cost_keyword_candidates(
                 state, player, object_id, obj,
             ));
             // CR 702.37c / CR 702.168b + CR 708.4: Morph / Megamorph / Disguise
@@ -11949,10 +11955,10 @@ fn casting_candidates(
             }
         } else {
             // CR 118.9 + CR 601.2b: without a free-cast permission the alternative-cost
-            // keywords are still announceable casts of a hand card (sole candidates, no
+            // keywords are still announceable casts of the card (sole candidates, no
             // `Normal` entry), so a card whose printed cost is unaffordable but whose
             // alternative cost is affordable stays a legal action.
-            candidates.extend(hand_alternative_cost_keyword_candidates(
+            candidates.extend(alternative_cost_keyword_candidates(
                 state, player, object_id, obj,
             ));
             // CR 601.2b + CR 702.37c / CR 702.168b: the face-down cast is one more
@@ -11964,7 +11970,7 @@ fn casting_candidates(
             {
                 candidates.push(CastingVariant::FaceDown);
             }
-            // CR 118.9b: an alternative cost is optional, so once the hand cast has
+            // CR 118.9b: an alternative cost is optional, so once the cast has
             // two or more alternative methods -- counting the granted/printed ones
             // pushed above (Blitz, Evoke, Dash, ...) together with the keyword
             // alternatives just added -- the N-way election must keep the printed-cost
@@ -12488,11 +12494,11 @@ fn prepare_spell_cast_announced_inner(
     } else {
         None
     };
-    // CR 702.109a: Dash — when casting from hand with Keyword::Dash, the dash
+    // CR 702.109a: Dash — when casting with Keyword::Dash, the dash
     // mana cost replaces the printed cost (opt-in via `variant_override`). Read
     // the *effective* spell keywords so a Dash cost granted by a static
     // (CR 604.1) is honored, not just printed Dash.
-    let dash_cost = if obj.zone == Zone::Hand {
+    let dash_cost = if keyword_alternative_cost_zone(state, obj) {
         effective_spell_keywords_for(state, player, object_id, is_fuse_variant)
             .iter()
             .find_map(|k| match k {
@@ -12510,9 +12516,9 @@ fn prepare_spell_cast_announced_inner(
     // *effective* spell keywords so a Blitz cost granted by a static
     // (CR 604.1) is honored; CR 702.152b makes Blitz single-instance, so the
     // dedup-by-kind collector is correct.
-    // CR 702.152a + CR 601.2a: announced from the hand, or from the graveyard
-    // under the permission resolved for this Blitz cast above.
-    let blitz_cost = if obj.zone == Zone::Hand
+    // CR 702.152a + CR 601.2a: announced from the hand or command zone, or from
+    // the graveyard under the permission resolved for this Blitz cast above.
+    let blitz_cost = if keyword_alternative_cost_zone(state, obj)
         || (obj.zone == Zone::Graveyard && rider_graveyard_authority.is_some())
     {
         effective_spell_keywords_for(state, player, object_id, is_fuse_variant)
@@ -12531,12 +12537,12 @@ fn prepare_spell_cast_announced_inner(
         None => (None, None),
     };
 
-    // CR 702.137a: Spectacle — when casting from hand with Keyword::Spectacle, the
+    // CR 702.137a: Spectacle — when casting with Keyword::Spectacle, the
     // spectacle mana cost replaces the printed cost (opt-in via `variant_override`,
     // gated on an opponent having lost life this turn at offer time). Read the
     // *effective* spell keywords so a Spectacle cost granted by a static
     // (CR 604.1) is honored, not just printed Spectacle.
-    let spectacle_cost = if obj.zone == Zone::Hand {
+    let spectacle_cost = if keyword_alternative_cost_zone(state, obj) {
         effective_spell_keywords_for(state, player, object_id, is_fuse_variant)
             .iter()
             .find_map(|k| match k {
@@ -20915,6 +20921,19 @@ fn cast_face_choice_offered_from_zone(
         || (state.format_config.command_zone && obj.zone == Zone::Command && obj.is_commander)
 }
 
+/// CR 601.2a + CR 903.8 + CR 118.9a: whether `obj` is in a zone its owner casts it from
+/// by the rules alone: their hand, or the command zone for a commander or signature
+/// spell. No permission has chosen how such a card is cast, so the card's keyword
+/// alternative costs (dash, evoke, overload, …) are open there. Casts from exile, a
+/// graveyard or a library depend on the permission that allows them.
+fn keyword_alternative_cost_zone(state: &GameState, obj: &GameObject) -> bool {
+    match obj.zone {
+        Zone::Hand => true,
+        Zone::Command => state.format_config.command_zone && obj.uses_command_zone_rules(),
+        _ => false,
+    }
+}
+
 /// CR 716.3a: A graveyard Adventure grant, or the Adventure face's own
 /// graveyard permission, opens the alternative spell face.
 fn graveyard_adventure_face_offered(state: &GameState, obj: &GameObject, player: PlayerId) -> bool {
@@ -24041,7 +24060,10 @@ fn evoke_cast_choice_eligibility(
     card_id: CardId,
 ) -> Option<EvokeCastChoiceEligibility> {
     let object = state.objects.get(&object_id)?;
-    if object.card_id != card_id || object.owner != player || object.zone != Zone::Hand {
+    if object.card_id != card_id
+        || object.owner != player
+        || !keyword_alternative_cost_zone(state, object)
+    {
         return None;
     }
 
@@ -24418,12 +24440,12 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.119a-b: Emerge — when a hand card has Keyword::Emerge and both
+    // CR 702.119a-b: Emerge — when the card has Keyword::Emerge and both
     // costs are affordable, present a choice. Emerge affordability includes a
     // legal printed-quality sacrifice and the reduced emerge cost after that
     // permanent's mana value is subtracted.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(emerge_cost) = effective_emerge_cost(state, player, object_id) {
                 let (normal_cost, normal_affordable) =
                     normal_cast_choice_cost_and_affordability(state, player, object_id, obj);
@@ -24475,11 +24497,11 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.109a + CR 118.9: Dash — opt-in pure-mana alternative cost. When a
-    // hand card has Keyword::Dash and both the printed and dash costs are
+    // CR 702.109a + CR 118.9: Dash — opt-in pure-mana alternative cost. When the
+    // card has Keyword::Dash and both the printed and dash costs are
     // affordable, present the choice; auto-route when only dash is payable.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(dash_cost) = effective_spell_keywords(state, player, object_id)
                 .iter()
                 .find_map(|k| match k {
@@ -24552,14 +24574,14 @@ fn continue_cast_after_face_choice(
             let (normal_cost, normal_cost_affordable) =
                 normal_cast_choice_cost_and_affordability(printed_state, player, object_id, obj);
             // CR 601.2a: whether the PRINTED-cost cast is on offer at all.
-            // From hand it always is. From the graveyard it is only on offer
+            // From the hand or command zone it always is. From the graveyard it is only on offer
             // when some permission authorizes an unconstrained cast (e.g.
             // Muldrotha / Lurrus). A "using its blitz ability" permission
             // (Sabin, Master Monk / Tenacious Underdog) does NOT: it grants
             // the blitz cast only.
-            let from_hand = obj.zone == Zone::Hand;
+            let rules_zone = keyword_alternative_cost_zone(state, obj);
             let printed_cost_cast_allowed =
-                from_hand || graveyard_printed_cast_allowed(state, player, object_id);
+                rules_zone || graveyard_printed_cast_allowed(state, player, object_id);
             // CR 118.9b: alternative costs are optional, so whenever BOTH the
             // printed and blitz casts are legal and affordable the player must
             // get the choice — including from the graveyard under an
@@ -24609,7 +24631,9 @@ fn continue_cast_after_face_choice(
     // auto-route when only the spectacle cost is payable. Mirrors the Blitz
     // opt-in flow (spectacle has no resolution riders).
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand && an_opponent_lost_life_this_turn(state, player) {
+        if keyword_alternative_cost_zone(state, obj)
+            && an_opponent_lost_life_this_turn(state, player)
+        {
             if let Some(spectacle_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::Spectacle(cost) => Some(cost.clone()),
                 _ => None,
@@ -24653,8 +24677,8 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.76a + CR 118.9: Prowl — opt-in pure-mana alternative cost from
-    // hand, available only if a creature the caster controlled dealt combat
+    // CR 702.76a + CR 118.9: Prowl — opt-in pure-mana alternative cost,
+    // available only if a creature the caster controlled dealt combat
     // damage to a player this turn while sharing one of the spell's creature
     // types. When the gate holds and both the printed and prowl costs are
     // affordable, present the choice; auto-route when only the prowl cost is
@@ -24662,7 +24686,9 @@ fn continue_cast_after_face_choice(
     // substitution; its provenance is tagged at resolution (stack.rs) so "if its
     // prowl cost was paid" intervening-ifs can read it.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand && prowl_damage_ledger_satisfied(state, player, object_id) {
+        if keyword_alternative_cost_zone(state, obj)
+            && prowl_damage_ledger_satisfied(state, player, object_id)
+        {
             if let Some(prowl_cost) = effective_spell_keywords(state, player, object_id)
                 .into_iter()
                 .find_map(|k| match k {
@@ -24709,13 +24735,13 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.96a: Overload — when a hand card has Keyword::Overload and both
+    // CR 702.96a: Overload — when the card has Keyword::Overload and both
     // costs are affordable, present a choice. Auto-skip when only one cost is
     // viable. Mirrors the Evoke opt-in flow: Overload is opt-in via
     // variant_override (the printed mana cost remains the default) so the only
     // routing needed is when the player picks the overload cost.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(overload_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::Overload(cost) => Some(cost.clone()),
                 _ => None,
@@ -24760,19 +24786,14 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.162a: More Than Meets the Eye — when a hand card has
+    // CR 702.162a: More Than Meets the Eye — when the card has
     // `Keyword::MoreThanMeetsTheEye(cost)` and both costs are affordable, present
     // a choice between the printed mana cost and the MTMTE alternative cost. Auto-
     // skip to the MTMTE path when only the alternative cost is payable. Mirrors the
     // Overload opt-in flow: MTMTE is opt-in via `variant_override` so a fall-through
     // proceeds as a normal (front-face) cast.
-    //
-    // CR 702.162a defines MTMTE as functioning in "any zone from which the spell
-    // may be cast." This offer is intentionally narrowed to `Zone::Hand` for the
-    // current class — every printed MTMTE card is cast from hand, matching every
-    // other hand-zone alternative-cost keyword (Overload, Cleave, Evoke, ...).
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(mtmte_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::MoreThanMeetsTheEye(cost) => Some(cost.clone()),
                 _ => None,
@@ -24823,7 +24844,7 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.148a + CR 118.9: Cleave — when a hand card has `Keyword::Cleave(cost)`
+    // CR 702.148a + CR 118.9: Cleave — when the card has `Keyword::Cleave(cost)`
     // and a parsed `cleave_variant` (the bracket-removed ability set), present a
     // choice between the printed mana cost and the cleave cost when both are
     // affordable. Auto-skip to the cleave path when only the cleave cost is
@@ -24832,7 +24853,7 @@ fn continue_cast_after_face_choice(
     // cast. The `cleave_variant.is_some()` gate guards against offering cleave on
     // an object whose alternate ability set was not parsed.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand && obj.cleave_variant.is_some() {
+        if keyword_alternative_cost_zone(state, obj) && obj.cleave_variant.is_some() {
             if let Some(cleave_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::Cleave(cost) => Some(cost.clone()),
                 _ => None,
@@ -24904,13 +24925,13 @@ fn continue_cast_after_face_choice(
         }) = bestow_offer(state, player, object_id, obj, OfferRoute::Unannounced)
         {
             // CR 601.2a: whether the PRINTED creature cast is on offer at all.
-            // From hand it always is. From the graveyard only when some
+            // From the hand or command zone it always is. From the graveyard only when some
             // permission authorizes an unconstrained cast (Muldrotha). Detective's
             // Phoenix's own "using its bestow ability" rider grants the bestow
             // cast only. Bestow twin of the Blitz block's gate.
-            let from_hand = obj.zone == Zone::Hand;
+            let rules_zone = keyword_alternative_cost_zone(state, obj);
             let printed_cost_cast_allowed =
-                from_hand || graveyard_printed_cast_allowed(state, player, object_id);
+                rules_zone || graveyard_printed_cast_allowed(state, player, object_id);
             // CR 601.2a + CR 118.9b: priced under the printed cast's own
             // terms, as the Blitz block's printed branch is.
             let printed_terms = graveyard_printed_cast_terms_state(state, player, object_id);
@@ -24981,7 +25002,7 @@ fn continue_cast_after_face_choice(
     //
     // CR 702.140a: bind ownership to the spell, not the caster.
     if let Some(obj) = state.objects.get(&object_id) {
-        if matches!(obj.zone, Zone::Hand | Zone::Command)
+        if keyword_alternative_cost_zone(state, obj)
             || (obj.zone == Zone::Exile
                 && has_exile_cast_permission(
                     state,
@@ -25043,7 +25064,7 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.113a: Awaken — when a hand card has `Keyword::Awaken { cost }` and
+    // CR 702.113a: Awaken — when the card has `Keyword::Awaken { cost }` and
     // both the printed cost AND the awaken cost are affordable AND there is at
     // least one land you control to awaken, present the choice. Auto-skip when
     // only one path is viable. Mirrors the Overload / Bestow opt-in flow: awaken
@@ -25056,7 +25077,7 @@ fn continue_cast_after_face_choice(
     // fall through without offering the prompt (mirrors Bestow's
     // `has_legal_creature_target` gate).
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(awaken_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::Awaken { cost, .. } => Some(cost.clone()),
                 _ => None,
@@ -25111,12 +25132,12 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.176a: Impending — when a hand card has `Keyword::Impending { cost, .. }`
+    // CR 702.176a: Impending — when the card has `Keyword::Impending { cost, .. }`
     // and both costs are affordable, present a choice. Auto-skip when only one cost
     // is viable. Impending is opt-in via `variant_override` so a fall-through
     // proceeds as a normal creature cast with no time counters.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(impending_cost) = obj.keywords.iter().find_map(|k| match k {
                 crate::types::keywords::Keyword::Impending { cost, .. } => Some(cost.clone()),
                 _ => None,
@@ -25158,12 +25179,12 @@ fn continue_cast_after_face_choice(
         }
     }
 
-    // CR 702.160a: Prototype — when a hand card has complete prototype
+    // CR 702.160a: Prototype — when the card has complete prototype
     // secondary characteristics, present a choice between the printed mana cost
     // and the prototype cost when both are affordable. Prototype is opt-in via
     // `variant_override`, so falling through proceeds as the printed creature.
     if let Some(obj) = state.objects.get(&object_id) {
-        if obj.zone == Zone::Hand {
+        if keyword_alternative_cost_zone(state, obj) {
             if let Some(prototype_form) = prototype_form_from_object(obj) {
                 let (normal_cost, normal_affordable) =
                     normal_cast_choice_cost_and_affordability(state, player, object_id, obj);
@@ -35803,7 +35824,7 @@ enum OfferRoute<'a> {
 impl<'a> OfferRoute<'a> {
     /// CR 702.152a + CR 702.103a + CR 601.2a: the graveyard authority the
     /// offer is priced under, or `Err` when the method can't be announced from
-    /// the object's zone. `Ok(None)` is a cast from the hand. `state` is the
+    /// the object's zone. `Ok(None)` is a cast from the hand or command zone. `state` is the
     /// spell as it will be cast (for Bestow, the bestowed Aura).
     fn authority(
         self,
@@ -35814,7 +35835,7 @@ impl<'a> OfferRoute<'a> {
         rider: CastingVariant,
     ) -> Result<Option<std::borrow::Cow<'a, GraveyardCastAuthority>>, ()> {
         match (self, obj.zone) {
-            (OfferRoute::Unannounced, Zone::Hand) => Ok(None),
+            (OfferRoute::Unannounced, _) if keyword_alternative_cost_zone(state, obj) => Ok(None),
             (OfferRoute::Unannounced, Zone::Graveyard) => {
                 match resolve_graveyard_authority(state, player, object_id, Some(rider), None) {
                     Ok(GraveyardAuthorityResolution::Complete(authority)) => {
@@ -35971,7 +35992,7 @@ fn bestow_offer(
     obj: &GameObject,
     route: OfferRoute<'_>,
 ) -> Option<BestowOffer> {
-    if !matches!(obj.zone, Zone::Hand | Zone::Graveyard) {
+    if !(keyword_alternative_cost_zone(state, obj) || obj.zone == Zone::Graveyard) {
         return None;
     }
     // CR 702.103a + CR 604.1: read bestow from effective keywords so a bestow
