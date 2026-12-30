@@ -10773,31 +10773,33 @@ pub fn type_filter_matches(
             | TypeFilter::Subtype(_) => false,
         };
     }
+    // CR 709.4c: a split card off the stack has each card type on either half.
+    let core_types = obj.effective_core_types();
     match tf {
-        TypeFilter::Creature => obj.card_types.core_types.contains(&CoreType::Creature),
-        TypeFilter::Land => obj.card_types.core_types.contains(&CoreType::Land),
+        TypeFilter::Creature => core_types.contains(&CoreType::Creature),
+        TypeFilter::Land => core_types.contains(&CoreType::Land),
         // CR 301: Artifact type check.
-        TypeFilter::Artifact => obj.card_types.core_types.contains(&CoreType::Artifact),
-        TypeFilter::Enchantment => obj.card_types.core_types.contains(&CoreType::Enchantment),
+        TypeFilter::Artifact => core_types.contains(&CoreType::Artifact),
+        TypeFilter::Enchantment => core_types.contains(&CoreType::Enchantment),
         // CR 304: Instant type check.
-        TypeFilter::Instant => obj.card_types.core_types.contains(&CoreType::Instant),
-        TypeFilter::Sorcery => obj.card_types.core_types.contains(&CoreType::Sorcery),
+        TypeFilter::Instant => core_types.contains(&CoreType::Instant),
+        TypeFilter::Sorcery => core_types.contains(&CoreType::Sorcery),
         // CR 306: Planeswalker type check.
-        TypeFilter::Planeswalker => obj.card_types.core_types.contains(&CoreType::Planeswalker),
+        TypeFilter::Planeswalker => core_types.contains(&CoreType::Planeswalker),
         // CR 310: Battle type check.
-        TypeFilter::Battle => obj.card_types.core_types.contains(&CoreType::Battle),
+        TypeFilter::Battle => core_types.contains(&CoreType::Battle),
         // CR 308.1: Kindred type check.
-        TypeFilter::Kindred => obj.card_types.core_types.contains(&CoreType::Kindred),
+        TypeFilter::Kindred => core_types.contains(&CoreType::Kindred),
         // CR 314.1: Scheme type check.
-        TypeFilter::Scheme => obj.card_types.core_types.contains(&CoreType::Scheme),
+        TypeFilter::Scheme => core_types.contains(&CoreType::Scheme),
         // CR 403.3: Permanents exist only on the battlefield — creatures, artifacts, enchantments, lands, planeswalkers, battles.
         TypeFilter::Permanent => {
-            obj.card_types.core_types.contains(&CoreType::Creature)
-                || obj.card_types.core_types.contains(&CoreType::Artifact)
-                || obj.card_types.core_types.contains(&CoreType::Enchantment)
-                || obj.card_types.core_types.contains(&CoreType::Land)
-                || obj.card_types.core_types.contains(&CoreType::Planeswalker)
-                || obj.card_types.core_types.contains(&CoreType::Battle)
+            core_types.contains(&CoreType::Creature)
+                || core_types.contains(&CoreType::Artifact)
+                || core_types.contains(&CoreType::Enchantment)
+                || core_types.contains(&CoreType::Land)
+                || core_types.contains(&CoreType::Planeswalker)
+                || core_types.contains(&CoreType::Battle)
         }
         TypeFilter::Card | TypeFilter::Any => true,
         TypeFilter::Non(inner) => !type_filter_matches(inner, obj, all_creature_types),
@@ -14310,7 +14312,7 @@ fn matches_filter_prop(
         }
         // CR 205.2a: distinct card types of the candidate object.
         FilterProp::CardTypeCount { comparator, count } => comparator.evaluate(
-            distinct_core_type_count(&obj.card_types.core_types),
+            distinct_core_type_count(&obj.effective_core_types()),
             i32::from(*count),
         ),
         FilterProp::HasSupertype { value } => obj.card_types.supertypes.contains(value),
@@ -14410,11 +14412,11 @@ fn matches_filter_prop(
                 || crate::game::game_object::chosen_card_type_of(&source.chosen_attributes),
                 |binding| binding.answer,
             )
-            .is_some_and(|chosen| obj.card_types.core_types.contains(&chosen)),
+            .is_some_and(|chosen| obj.effective_core_types().contains(&chosen)),
         FilterProp::MatchesLastChosenCardPredicate => matches_last_chosen_card_predicate(
             &state.last_named_choice,
-            &obj.card_types.core_types,
-            &obj.color,
+            &obj.effective_core_types(),
+            &obj.effective_colors(),
         ),
         // CR 701.60b: Match creatures with the suspected designation.
         FilterProp::Suspected => obj.is_suspected,
@@ -16049,7 +16051,7 @@ fn object_shared_quality_values(
             // CR 202.3d + CR 202.3e: combined MV off the stack, chosen half (with
             // announced X) on the stack.
             mana_value: obj.effective_mana_value(),
-            core_types: &obj.card_types.core_types,
+            core_types: &obj.effective_core_types(),
             subtypes: &obj.card_types.subtypes,
             colors: &effective_colors,
             keywords: &obj.keywords,

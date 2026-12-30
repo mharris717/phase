@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -3859,6 +3860,34 @@ impl GameObject {
         }
     }
 
+    /// CR 709.4c + CR 709.4d: This object's card types accounting for the split
+    /// card rule. Off the stack, a split card has each card type on either half;
+    /// a non-fused split spell on the stack has only the chosen half's (a fused
+    /// spell's union is already in `card_types`, see
+    /// `restore_fused_split_characteristics`).
+    ///
+    /// CR 709.3a + CR 601.3e: once a half is elected (`cast_face_committed`),
+    /// only that half is evaluated, even while the card is still in the zone it
+    /// is being cast from.
+    pub fn effective_core_types(&self) -> Cow<'_, [CoreType]> {
+        let own = &self.card_types.core_types;
+        let half = self
+            .split_half_to_combine(self.zone)
+            .filter(|_| !self.face_down && !self.cast_face_committed);
+        match half {
+            Some(half) if half.card_types.core_types.iter().any(|t| !own.contains(t)) => {
+                let mut combined = own.clone();
+                for core_type in &half.card_types.core_types {
+                    if !combined.contains(core_type) {
+                        combined.push(*core_type);
+                    }
+                }
+                Cow::Owned(combined)
+            }
+            _ => Cow::Borrowed(own),
+        }
+    }
+
     pub(crate) fn with_effective_colors<T>(&self, read: impl FnOnce(&[ManaColor]) -> T) -> T {
         self.with_effective_colors_in_zone(self.zone, read)
     }
@@ -4050,7 +4079,7 @@ impl GameObject {
         crate::types::game_state::ZoneChangeRecord {
             object_id,
             name: self.name.clone(),
-            core_types: self.card_types.core_types.clone(),
+            core_types: self.effective_core_types().into_owned(),
             subtypes: self.card_types.subtypes.clone(),
             supertypes: self.card_types.supertypes.clone(),
             keywords: self.keywords.clone(),
@@ -4511,7 +4540,7 @@ impl GameObject {
             mana_value: self.effective_mana_value(),
             controller: self.controller,
             owner: self.owner,
-            card_types: self.card_types.core_types.clone(),
+            card_types: self.effective_core_types().into_owned(),
             subtypes: self.card_types.subtypes.clone(),
             supertypes: self.card_types.supertypes.clone(),
             keywords: self.keywords.clone(),
