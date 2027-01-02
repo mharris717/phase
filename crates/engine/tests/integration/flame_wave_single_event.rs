@@ -990,6 +990,7 @@ fn the_forecast_of_a_departed_copys_damage_reads_it_as_it_left() {
         let from_blue = scenario.add_real_card(P1, "Nacatl Outlander", Zone::Battlefield, db);
         scenario.with_mana_pool(P0, mana(ManaType::Blue, 4));
         let mut runner = scenario.build();
+        runner.state_mut().debug_mode = true;
         let cast = cast_action(runner.state(), spark);
         runner.act(cast).expect("cast Spark Double");
         runner.pass_both_players();
