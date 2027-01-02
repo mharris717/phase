@@ -3049,12 +3049,12 @@ fn stage_earlier_apnap_lifelink(
     legs: &mut [PendingCombatLeg],
     index: usize,
     rank: usize,
-    follow_up_may_prompt: bool,
+    follow_up_asks: bool,
     accums: &mut PhaseCAccumulators,
     dealers: &mut ShownDamageDealers,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), GainStagePause> {
-    let leg_may_prompt = follow_up_may_prompt || combat_leg_may_prompt(state, &legs[index]);
+    let next_may_prompt = follow_up_asks || combat_leg_may_prompt(state, &legs[index]);
     let damages_player = matches!(
         &legs[index].survivor,
         Some(ProposedEvent::Damage {
@@ -3084,7 +3084,7 @@ fn stage_earlier_apnap_lifelink(
         .filter_map(|(source_id, controller, amount)| {
             let gain_rank = crate::game::topology::apnap_team_rank(state, controller);
             let chooser_rank = lifelink_gain_rank(state, controller, amount);
-            let earlier = leg_may_prompt && chooser_rank.is_some_and(|chooser| chooser < rank);
+            let earlier = next_may_prompt && chooser_rank.is_some_and(|chooser| chooser < rank);
             let scheduled_rank = chooser_rank.unwrap_or(gain_rank);
             let same_team = damages_player && gain_rank == rank && scheduled_rank <= rank;
             (earlier || same_team).then_some((scheduled_rank, source_id, controller, amount))
@@ -3176,24 +3176,9 @@ fn run_phase_c_legs(
     for index in 0..legs.len() {
         // CR 616.1 + CR 101.4: stage gains whose choices precede this result.
         if let Some(rank) = survivor_apnap_rank(state, &legs[index]) {
-            let due = floored_follow_up_gains(state, &legs[index], owed.tally);
-            let follow_up_may_prompt = due.iter().any(|follow_up| {
-                lifelink_gain_rank(state, follow_up.gain.controller, follow_up.gain.amount)
-                    .is_some()
-            });
-            if let Err(pause) = stage_earlier_apnap_lifelink(
-                state,
-                legs,
-                index,
-                rank,
-                follow_up_may_prompt,
-                accums,
-                &mut dealers,
-                events,
-            )
-            .and_then(|()| {
-                stage_follow_up_gains(state, due, owed, &mut accums.staged_gains, events)
-            }) {
+            if let Err(pause) =
+                stage_gains_before_leg(state, legs, index, rank, owed, accums, &mut dealers, events)
+            {
                 return PhaseCRunOutcome::PausedOnGain { index, pause };
             }
             if state.game_end.is_some() {
@@ -3325,6 +3310,8 @@ struct OwedFollowUps<'a> {
 struct FollowUpGain {
     shield: AppliedReplacementKey,
     gain: PendingLifelinkGain,
+    /// The APNAP rank of the player this gain asks an ordering of, if it asks.
+    chooser: Option<usize>,
     source_id: ObjectId,
     /// A delayed trigger the follow-up also sets up (Intervention Pact).
     then: Option<crate::types::ability::ResolvedAbility>,
@@ -3332,9 +3319,10 @@ struct FollowUpGain {
 
 /// CR 120.4d + CR 615.5: "prevent that damage. You gain life equal to the damage
 /// prevented this way" (Awe Strike) puts a life gain in the same damage event as
-/// the batch's losses. These are the gains that belong to the total `leg`
-/// damages, where a life floor guards it.
-fn floored_follow_up_gains(
+/// the batch's losses. These are the gains to choose before `leg`: those of the
+/// total it damages, where a life floor guards it, and those an earlier player
+/// orders first (CR 101.4). In that order.
+fn follow_up_gains_before_leg(
     state: &GameState,
     leg: &PendingCombatLeg,
     tally: &[PreventedDamageEntry],
@@ -3353,19 +3341,32 @@ fn floored_follow_up_gains(
     if !replacement::has_life_floor(state, *player, *source_id) {
         return Vec::new();
     }
-    tally
+    let mut gains: Vec<FollowUpGain> = tally
         .chunk_by(|a, b| a.key == b.key)
-        .filter_map(|group| follow_up_gain(state, group, *player))
-        .collect()
+        .filter_map(|group| follow_up_gain(state, group))
+        .collect();
+    let floored = |follow_up: &FollowUpGain| {
+        replacement::shares_life_total(state, *player, follow_up.gain.controller)
+    };
+    let latest = gains
+        .iter()
+        .filter(|follow_up| floored(follow_up))
+        .filter_map(|follow_up| follow_up.chooser)
+        .max();
+    gains.retain(|follow_up| {
+        floored(follow_up)
+            || follow_up
+                .chooser
+                .zip(latest)
+                .is_some_and(|(chooser, latest)| chooser < latest)
+    });
+    gains.sort_by_key(|follow_up| follow_up.chooser);
+    gains
 }
 
-/// `group`'s follow-up as a gain of `player`'s total, when gaining life is all it
-/// does to any life total.
-fn follow_up_gain(
-    state: &GameState,
-    group: &[PreventedDamageEntry],
-    player: PlayerId,
-) -> Option<FollowUpGain> {
+/// `group`'s follow-up as a life gain, when gaining life is all it does to any
+/// life total.
+fn follow_up_gain(state: &GameState, group: &[PreventedDamageEntry]) -> Option<FollowUpGain> {
     let shield = group[0].key;
     if matches!(shield, AppliedReplacementKey::Protection { .. }) {
         return None;
@@ -3403,10 +3404,7 @@ fn follow_up_gain(
         && rider.repeat_for.is_none()
         && rider.unless_pay.is_none();
     let controller = rider.controller;
-    if !plain
-        || !crate::game::players::is_alive(state, controller)
-        || !replacement::shares_life_total(state, player, controller)
-    {
+    if !plain || !crate::game::players::is_alive(state, controller) {
         return None;
     }
     let prevented = application.rider_amount(group);
@@ -3428,50 +3426,75 @@ fn follow_up_gain(
     };
     Some(FollowUpGain {
         shield,
+        chooser: lifelink_gain_rank(state, controller, amount),
         gain,
         source_id: rider.source_id,
         then,
     })
 }
 
-/// Choose the gains of `due` now, like lifelink gains, and hold them until the
+/// CR 101.4 + CR 616.1: choose every gain that comes before `legs[index]`,
+/// lifelink and follow-up gains in one APNAP order, and hold them until the
 /// batch's gains are made.
-fn stage_follow_up_gains(
+#[allow(clippy::too_many_arguments)]
+fn stage_gains_before_leg(
     state: &mut GameState,
-    due: Vec<FollowUpGain>,
+    legs: &mut [PendingCombatLeg],
+    index: usize,
+    rank: usize,
+    owed: &mut OwedFollowUps<'_>,
+    accums: &mut PhaseCAccumulators,
+    dealers: &mut ShownDamageDealers,
+    events: &mut Vec<GameEvent>,
+) -> Result<(), GainStagePause> {
+    for follow_up in follow_up_gains_before_leg(state, &legs[index], owed.tally) {
+        // Lifelink gains an earlier player orders go first.
+        if let Some(chooser) = follow_up.chooser {
+            stage_earlier_apnap_lifelink(
+                state, legs, index, chooser, true, accums, dealers, events,
+            )?;
+        }
+        stage_follow_up_gain(state, follow_up, owed, &mut accums.staged_gains, events)?;
+    }
+    stage_earlier_apnap_lifelink(state, legs, index, rank, false, accums, dealers, events)
+}
+
+/// Choose one follow-up's gain now, like a lifelink gain.
+fn stage_follow_up_gain(
+    state: &mut GameState,
+    follow_up: FollowUpGain,
     owed: &mut OwedFollowUps<'_>,
     held: &mut Vec<PendingLifelinkGain>,
     events: &mut Vec<GameEvent>,
 ) -> Result<(), GainStagePause> {
-    for follow_up in due {
-        // The group leaves the tally before the gain can pause, so a resumed
-        // batch neither chooses it again nor runs the follow-up again.
-        let (group, rest): (Vec<_>, Vec<_>) = std::mem::take(owed.tally)
-            .into_iter()
-            .partition(|entry| entry.key == follow_up.shield);
-        *owed.tally = rest;
-        push_prevented_events(
-            &group,
-            follow_up.shield.as_replacement_id().source,
-            DamageBatchOrigin::BatchInstruction,
-            owed.damage_batch_id,
-            events,
-        );
-        events.push(GameEvent::EffectResolved {
-            kind: EffectKind::GainLife,
-            source_id: follow_up.source_id,
-            subject: None,
-        });
-        if let Some(then) = &follow_up.then {
-            let result = crate::game::effects::resolve_ability_chain(state, then, events, 0);
-            debug_assert!(result.is_ok(), "setting up a delayed trigger cannot fail");
-        }
-        match stage_damage_lifelink_gain(state, follow_up.gain, events) {
-            GainStageOutcome::Staged(staged) => held.push(staged),
-            GainStageOutcome::Suppressed | GainStageOutcome::SettledInline => {}
-            GainStageOutcome::Paused(pause) => return Err(pause),
-            GainStageOutcome::GameOver => break,
-        }
+    // The group leaves the tally before the gain can pause, so a resumed batch
+    // neither chooses it again nor runs the follow-up again.
+    let (group, rest): (Vec<_>, Vec<_>) = std::mem::take(owed.tally)
+        .into_iter()
+        .partition(|entry| entry.key == follow_up.shield);
+    *owed.tally = rest;
+    push_prevented_events(
+        &group,
+        follow_up.shield.as_replacement_id().source,
+        DamageBatchOrigin::BatchInstruction,
+        owed.damage_batch_id,
+        events,
+    );
+    events.push(GameEvent::EffectResolved {
+        kind: EffectKind::GainLife,
+        source_id: follow_up.source_id,
+        subject: None,
+    });
+    if let Some(then) = &follow_up.then {
+        let result = crate::game::effects::resolve_ability_chain(state, then, events, 0);
+        debug_assert!(result.is_ok(), "setting up a delayed trigger cannot fail");
+    }
+    match stage_damage_lifelink_gain(state, follow_up.gain, events) {
+        GainStageOutcome::Staged(staged) => held.push(staged),
+        GainStageOutcome::Suppressed
+        | GainStageOutcome::SettledInline
+        | GainStageOutcome::GameOver => {}
+        GainStageOutcome::Paused(pause) => return Err(pause),
     }
     Ok(())
 }

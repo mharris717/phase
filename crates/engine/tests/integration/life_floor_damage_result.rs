@@ -506,7 +506,7 @@ fn life_floor_doubles_every_gain_of_the_damage_event() {
     let events = board.fight(1, true);
 
     // The gains are simultaneous: Sunstriker's 2 and Awe Strike's 5, each doubled.
-    assert_eq!(life_changes(&events, P1), vec![-5, 4, 10]);
+    assert_eq!(life_changes(&events, P1), vec![-5, 10, 4]);
     assert_eq!(board.runner.life(P1), 11);
 }
 
@@ -1075,4 +1075,86 @@ fn damage_forecast_counts_the_lifelink_of_a_self_hit() {
 
     assert_eq!(forecast.life_loss, 1);
     assert!(!forecast.lethal_to_player);
+}
+
+/// Pass priority until `player` holds it.
+fn pass_to(runner: &mut GameRunner, player: PlayerId) {
+    while !matches!(
+        runner.state().waiting_for,
+        WaitingFor::Priority { player: holder } if holder == player
+    ) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("priority passes around");
+    }
+}
+
+/// CR 101.4: an earlier defender orders their prevention gain before a later
+/// floored defender does, though the earlier one has no floor to hold it for.
+#[test]
+fn prevention_gain_choices_of_two_defenders_follow_turn_order() {
+    const P2: PlayerId = PlayerId(2);
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let at_p1 = scenario.add_vanilla(P0, 5, 5);
+    let at_p2 = scenario.add_vanilla(P0, 20, 20);
+    let prevented_at_p2 = scenario.add_vanilla(P0, 5, 5);
+    let mut awe_strikes = Vec::new();
+    for player in [P1, P2] {
+        scenario.add_enchantment_from_oracle(player, "Boon Reflection", BOON_REFLECTION);
+        scenario.add_enchantment_from_oracle(player, "Leyline of Hope", LEYLINE_OF_HOPE);
+        awe_strikes.push(
+            scenario
+                .add_spell_to_hand_from_oracle(player, "Awe Strike", true, AWE_STRIKE)
+                .id(),
+        );
+    }
+    scenario.add_enchantment_from_oracle(P2, "Worship", WORSHIP);
+    scenario.add_vanilla(P2, 0, 1);
+    scenario.with_life(P1, 20).with_life(P2, 2);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (at_p1, AttackTarget::Player(P1)),
+            (at_p2, AttackTarget::Player(P2)),
+            (prevented_at_p2, AttackTarget::Player(P2)),
+        ])
+        .expect("attack is legal");
+    pass_to(&mut runner, P1);
+    runner.cast(awe_strikes[0]).target_object(at_p1).resolve();
+    pass_to(&mut runner, P2);
+    runner
+        .cast(awe_strikes[1])
+        .target_object(prevented_at_p2)
+        .resolve();
+    pass_to_blocks(&mut runner);
+    while matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { .. }
+    ) {
+        runner.declare_blockers(&[]).expect("no blocks is legal");
+    }
+    runner.combat_damage();
+
+    let mut asked = Vec::new();
+    while let WaitingFor::ReplacementChoice {
+        player, candidates, ..
+    } = runner.state().waiting_for.clone()
+    {
+        asked.push(player);
+        let index = candidates
+            .iter()
+            .position(|candidate| format!("{candidate:?}").contains("Leyline"))
+            .expect("the Leyline is offered");
+        runner
+            .act(GameAction::ChooseReplacement { index })
+            .expect("a listed choice");
+    }
+    runner.combat_damage();
+
+    assert_eq!(asked, vec![P1, P2]);
+    assert_eq!(runner.life(P1), 32);
+    assert_eq!(runner.life(P2), 1);
 }
