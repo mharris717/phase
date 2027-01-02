@@ -1674,18 +1674,23 @@ fn poison_of(state: &GameState, seat: PlayerId) -> u32 {
     state.players[seat.0 as usize].poison_counters
 }
 
-/// CR 810.10 + CR 614.1: each head gets Prologue's counter with that head as the actor, so the
-/// caster's Vorinclex halves each one to zero; without it both land.
+/// CR 810.10 + CR 608.2c + CR 109.5 + CR 614.1: each head gets Prologue's counter and the caster
+/// is the one putting it, so the caster's own Vorinclex doubles both, and an opposing head's
+/// Vorinclex halves both to zero, its own included.
 #[test]
-fn each_opponent_poison_reads_the_scoped_actor() {
+fn each_opponent_poison_reads_the_caster_as_actor() {
     let at_13 = [(PlayerId(2), 6), (PlayerId(3), 7)];
-    for with_vorinclex in [false, true] {
+    for (owner, expected) in [
+        (None, (7, 8)),
+        (Some(AI), (8, 9)),
+        (Some(PlayerId(2)), (6, 7)),
+    ] {
         let (mut runner, ids) = board(FormatConfig::two_headed_giant(), 4, &at_13, |s| {
             let prologue = prologue_to_phyresis(s);
             s.add_basic_land(AI, ManaColor::Blue);
             s.add_basic_land(AI, ManaColor::Blue);
-            if with_vorinclex {
-                vorinclex(s, AI);
+            if let Some(owner) = owner {
+                vorinclex(s, owner);
             }
             vec![prologue]
         });
@@ -1695,14 +1700,14 @@ fn each_opponent_poison_reads_the_scoped_actor() {
             poison_of(runner.state(), PlayerId(2)),
             poison_of(runner.state(), PlayerId(3)),
         );
-        if with_vorinclex {
-            assert_eq!(heads, (6, 7));
+        assert_eq!(heads, expected, "Vorinclex: {owner:?}");
+        let added = (heads.0 + heads.1 - 13) as i32;
+        if added == 0 {
             assert_eq!(reason.kind, "poison_clock_no_poison_loss");
             assert_eq!(delta, 0.0);
         } else {
-            assert_eq!(heads, (7, 8));
             assert_eq!(reason.kind, "poison_clock_lethal");
-            assert_eq!(fact(&reason, "poison_added"), Some(2));
+            assert_eq!(fact(&reason, "poison_added"), Some(added.into()));
             assert!(delta > crate::policies::registry::STRONG_MAX);
         }
     }
@@ -1999,7 +2004,7 @@ fn halving_pair(scenario: &mut GameScenario, controller: PlayerId) -> ObjectId {
 }
 
 /// CR 616.1: Vorinclex and Halving Season both halve a counter their controller's opponent puts —
-/// the opponent itself for Prologue's each-opponent counter, the AI for its proliferate — so the
+/// the AI, both for Prologue's each-opponent counter and for its proliferate — so the
 /// preview stops for the order choice and the unread counter is pressure, not lethal.
 #[test]
 fn unread_direct_and_proliferate_deliveries_are_not_lethal() {
@@ -2007,7 +2012,7 @@ fn unread_direct_and_proliferate_deliveries_are_not_lethal() {
     let at_9 = [(OPPONENT, 9)];
     type Place = fn(&mut GameScenario) -> ObjectId;
     let rows: [(Place, Place); 2] = [
-        (prologue_to_phyresis, |s| halving_pair(s, AI)),
+        (prologue_to_phyresis, |s| halving_pair(s, OPPONENT)),
         (steady_progress, |s| halving_pair(s, OPPONENT)),
     ];
     for (card, replacements) in rows {
