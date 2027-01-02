@@ -36,8 +36,9 @@ use engine::types::match_config::MatchConfig;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::replay::{
-    ReplayHeader, ReplayLog, REPLAY_FORMAT_VERSION, SOLVED_TRIGGER_FORMAT_VERSION,
-    STACK_EXIT_EXILE_FORMAT_VERSION, TARGET_SWEEP_DAMAGE_FORMAT_VERSION,
+    ReplayHeader, ReplayLog, PLAYER_VOTE_FORMAT_VERSION, REPLAY_FORMAT_VERSION,
+    SOLVED_TRIGGER_FORMAT_VERSION, STACK_EXIT_EXILE_FORMAT_VERSION,
+    TARGET_SWEEP_DAMAGE_FORMAT_VERSION,
 };
 use engine::types::zones::Zone;
 use std::sync::Arc;
@@ -581,6 +582,7 @@ fn assert_older_recordings_are_refused(auto_pass: bool) {
     for version in [
         SOLVED_TRIGGER_FORMAT_VERSION,
         STACK_EXIT_EXILE_FORMAT_VERSION,
+        PLAYER_VOTE_FORMAT_VERSION,
         REPLAY_FORMAT_VERSION,
     ] {
         let mut log = log.clone();
@@ -620,11 +622,7 @@ fn replay_as(
 
 /// The recording is refused for its sweep, and one from the current format replays.
 fn assert_refused_for_its_sweep(log: ReplayLog, initial: GameState) {
-    match replay_as(
-        STACK_EXIT_EXILE_FORMAT_VERSION,
-        log.clone(),
-        initial.clone(),
-    ) {
+    match replay_as(PLAYER_VOTE_FORMAT_VERSION, log.clone(), initial.clone()) {
         Err(ReplayError::Desync { message, .. }) => assert!(
             message.contains(&format!("version {TARGET_SWEEP_DAMAGE_FORMAT_VERSION}")),
             "{message}"
@@ -832,7 +830,7 @@ fn older_recordings_of_a_departed_copys_loyalty_ability_are_refused() {
     assert_eq!(state.objects[&spark].name, "Spark Double");
     assert_eq!(loyalty(state, bolas), Some(1));
 
-    let mut older = game.load(STACK_EXIT_EXILE_FORMAT_VERSION);
+    let mut older = game.load(PLAYER_VOTE_FORMAT_VERSION);
     older.seek(aimed_at).expect("the actions before the sweep");
     match older.seek(aimed_at + 1) {
         Err(ReplayError::Desync { index, message }) => {
@@ -890,8 +888,8 @@ fn a_copy_that_comes_and_goes_in_one_action_is_judged_by_its_own_ability() {
         }
         assert!(runner.state().stack.is_empty());
         assert_eq!(runner.state().objects[&bear].zone, Zone::Graveyard);
-        let replayed = replay_as(STACK_EXIT_EXILE_FORMAT_VERSION, log, initial)
-            .expect("no target-player sweep");
+        let replayed =
+            replay_as(PLAYER_VOTE_FORMAT_VERSION, log, initial).expect("no target-player sweep");
         assert_eq!(replayed.objects[&bear].zone, Zone::Graveyard);
     }
 }
@@ -927,8 +925,7 @@ fn a_sweep_before_a_turn_change_in_its_own_action_is_refused() {
             assert_eq!(state.players[1].life, 16);
             assert_refused_for_its_sweep(log, initial);
         } else {
-            replay_as(STACK_EXIT_EXILE_FORMAT_VERSION, log, initial)
-                .expect("no target-player sweep");
+            replay_as(PLAYER_VOTE_FORMAT_VERSION, log, initial).expect("no target-player sweep");
         }
     }
 }
@@ -973,8 +970,7 @@ fn a_sweep_chosen_as_a_triggers_mode_is_refused() {
             assert_refused_for_its_sweep(log, initial);
         } else {
             assert_eq!(state.players[1].life, 23);
-            replay_as(STACK_EXIT_EXILE_FORMAT_VERSION, log, initial)
-                .expect("no target-player sweep");
+            replay_as(PLAYER_VOTE_FORMAT_VERSION, log, initial).expect("no target-player sweep");
         }
     }
 }
@@ -1087,7 +1083,7 @@ fn older_recordings_of_a_copied_pyroclasm_still_replay() {
     );
     assert_eq!(runner.state().objects[&bear].zone, Zone::Graveyard);
 
-    log.format_version = Some(STACK_EXIT_EXILE_FORMAT_VERSION);
+    log.format_version = Some(PLAYER_VOTE_FORMAT_VERSION);
     let mut player = ReplayPlayer::from_test_checkpoint(log, initial);
     let replayed = player.seek(player.len()).expect("an older recording");
     assert_eq!(replayed.objects[&bear].zone, Zone::Graveyard);
