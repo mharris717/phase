@@ -29,43 +29,6 @@ const AETHER_SPIKE: &str = "Choose target spell. You get {E}{E} (two energy coun
 const TAIL_SWIPE: &str = "Choose target creature you control and target creature you don't control. If you cast this spell during your main phase, the creature you control gets +1/+1 until end of turn. Then those creatures fight each other. (Each deals damage equal to its power to the other.)";
 const BOON_OF_EREBOS: &str =
     "Target creature gets +2/+0 until end of turn. Regenerate it. You lose 2 life.";
-/// CR 609.7a: a shield for a chosen source knows that source's damage by its identity, so the
-/// forecast of a fight sees that the shield may change the damage and names no one.
-#[test]
-fn a_fight_under_a_shield_for_a_chosen_source_acts_on_nothing_yet() {
-    for shielded in [false, true] {
-        let mut scenario = GameScenario::new();
-        scenario.at_phase(Phase::PreCombatMain);
-        let own = scenario.add_creature(P0, "Own", 2, 2).id();
-        let theirs = scenario.add_creature(P1, "Theirs", 2, 2).id();
-        let shield = scenario
-            .add_spell_to_hand_from_oracle(P0, "Synthetic Shield", true, CHOSEN_SOURCE_SHIELD)
-            .id();
-        let fight = scenario
-            .add_spell_to_hand_from_oracle(P0, "Prey Upon", false, PREY_UPON)
-            .id();
-        let mut runner = scenario.build();
-        if shielded {
-            runner.cast(shield).target_object(own).commit();
-            runner.resolve_top();
-            runner
-                .act(GameAction::ChooseDamageSource { source: theirs })
-                .expect("choose the source");
-        }
-        runner.cast(fight).target_objects(&[own, theirs]).commit();
-        let entry = runner.state().stack.back().expect("Prey Upon").id;
-        let acted_on: Vec<TargetRef> = reach(runner.state(), entry)
-            .into_iter()
-            .filter(|(effect, _, _)| matches!(effect, Effect::Fight { .. }))
-            .flat_map(|(_, _, acted_on)| acted_on)
-            .collect();
-        assert_eq!(acted_on.is_empty(), shielded, "{acted_on:?}");
-        runner.resolve_top();
-        let zone = |id: ObjectId| runner.state().objects[&id].zone;
-        assert_eq!(zone(theirs), Zone::Graveyard);
-        assert_eq!(zone(own) == Zone::Battlefield, shielded);
-    }
-}
 const SELF_DESTRUCT: &str = "Target creature you control deals X damage to any other target and X damage to itself, where X is its power.";
 const ARC_TRAIL: &str = "Arc Trail deals 2 damage to any target and 1 damage to any other target.";
 
@@ -468,6 +431,44 @@ fn tail_swipe_fight_acts_on_both_declared_creatures() {
         (Some(Zone::Graveyard), Some(Zone::Graveyard)),
         "engine agreement: both creatures fought"
     );
+}
+
+/// CR 609.7a: a shield for a chosen source knows that source's damage by its identity, so the
+/// forecast of a fight sees that the shield may change the damage and names no one.
+#[test]
+fn a_fight_under_a_shield_for_a_chosen_source_acts_on_nothing_yet() {
+    for shielded in [false, true] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let own = scenario.add_creature(P0, "Own", 2, 2).id();
+        let theirs = scenario.add_creature(P1, "Theirs", 2, 2).id();
+        let shield = scenario
+            .add_spell_to_hand_from_oracle(P0, "Synthetic Shield", true, CHOSEN_SOURCE_SHIELD)
+            .id();
+        let fight = scenario
+            .add_spell_to_hand_from_oracle(P0, "Prey Upon", false, PREY_UPON)
+            .id();
+        let mut runner = scenario.build();
+        if shielded {
+            runner.cast(shield).target_object(own).commit();
+            runner.resolve_top();
+            runner
+                .act(GameAction::ChooseDamageSource { source: theirs })
+                .expect("choose the source");
+        }
+        runner.cast(fight).target_objects(&[own, theirs]).commit();
+        let entry = runner.state().stack.back().expect("Prey Upon").id;
+        let acted_on: Vec<TargetRef> = reach(runner.state(), entry)
+            .into_iter()
+            .filter(|(effect, _, _)| matches!(effect, Effect::Fight { .. }))
+            .flat_map(|(_, _, acted_on)| acted_on)
+            .collect();
+        assert_eq!(acted_on.is_empty(), shielded, "{acted_on:?}");
+        runner.resolve_top();
+        let zone = |id: ObjectId| runner.state().objects[&id].zone;
+        assert_eq!(zone(theirs), Zone::Graveyard);
+        assert_eq!(zone(own) == Zone::Battlefield, shielded);
+    }
 }
 
 #[test]

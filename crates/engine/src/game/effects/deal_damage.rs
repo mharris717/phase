@@ -18507,11 +18507,22 @@ Planeswalkers you control have \"[+2]: This planeswalker deals 1 damage to each 
             (None, vec![(ObjectId(99), None)], vec![(ObjectId(99), None)]),
             (
                 Some(DamageSource::EachTarget),
-                vec![(ObjectId(1), None), (ObjectId(2), None)],
+                vec![(ObjectId(1), Some(4)), (ObjectId(2), Some(5))],
                 vec![],
             ),
         ] {
             let mut state = GameState::new_two_player(42);
+            for (card, incarnation) in [(1, 4), (2, 5)] {
+                let id = create_object(
+                    &mut state,
+                    CardId(card),
+                    PlayerId(0),
+                    "Source".to_string(),
+                    Zone::Battlefield,
+                );
+                assert_eq!(id, ObjectId(card));
+                state.objects.get_mut(&id).unwrap().incarnation = incarnation;
+            }
             let mut root = damage(damage_source);
             state.resolving_stack_entry = Some(carrier(&root));
             assert_eq!(damage_recipients(&state, &root), player);
