@@ -988,6 +988,8 @@ fn the_forecast_of_a_departed_copys_damage_reads_it_as_it_left() {
         let spark = scenario.add_real_card(P0, "Spark Double", Zone::Hand, db);
         let from_red = scenario.add_real_card(P1, "Silver Knight", Zone::Battlefield, db);
         let from_blue = scenario.add_real_card(P1, "Nacatl Outlander", Zone::Battlefield, db);
+        // A second legal target, so that the target is chosen and not picked automatically.
+        scenario.add_vanilla(P0, 2, 2);
         scenario.with_mana_pool(P0, mana(ManaType::Blue, 4));
         let mut runner = scenario.build();
         runner.state_mut().debug_mode = true;
