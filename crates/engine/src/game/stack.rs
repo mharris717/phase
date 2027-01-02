@@ -253,6 +253,13 @@ pub(super) fn abandon_active_resolution_carrier(
             .take_active_copy_token()
             .expect("the checked CopyToken owner is the active frame");
     }
+    // CR 706.3a + CR 800.4a: so do the dice whose results branch asked the question.
+    if matches!(
+        state.resolution_stack.last(),
+        Some(ResolutionFrame::DieRoll(_))
+    ) {
+        let _ = state.take_active_die_roll_frame();
+    }
     if state.active_coin_flip_frame().is_none() {
         let _ = state
             .clear_active_ability_continuation()

@@ -2089,11 +2089,11 @@ pub(crate) fn eliminate_players(
         if let Some(waiting_pid) = state.waiting_for.acting_player() {
             let preserve_copy = copy_recovery_unproved
                 && matches!(state.waiting_for, WaitingFor::CopyRetarget { .. });
-            // CR 117.2e + CR 608.2m: the rest of the player's own resolution is still to be
-            // followed, so nobody gets priority: the action boundary ends the question and
-            // finishes the resolution (`engine_resolution_choices::end_departed_question`).
-            let ends_at_the_boundary = !state.resolution_stack.is_empty()
-                && super::engine_resolution_choices::departed_question_is_open(state);
+            // CR 117.2e + CR 608.2m: the resolution that asks is not over, so nobody gets
+            // priority: the action boundary ends the question and finishes the resolution
+            // (`engine_resolution_choices::end_departed_question`).
+            let ends_at_the_boundary =
+                super::engine_resolution_choices::departed_question_owes_instructions(state);
             if !preserve_copy && !ends_at_the_boundary && !players::is_alive(state, waiting_pid) {
                 // CR 117.3b + CR 800.4j: the question was the last instruction of a
                 // resolution, after which the active player gets priority.
@@ -2294,6 +2294,9 @@ pub(crate) fn eliminate_players(
                     outside_game_subset,
                     super::engine_resolution_choices::DepartureSettlement::NotSettled
                 )
+                // CR 608.2m: the action boundary ends the departed player's question and
+                // then finishes the resolution.
+                && !super::engine_resolution_choices::departed_question_owes_instructions(state)
                 // CR 608.2m: a surviving player still owes a poll an answer.
                 && state.pending_player_scope_unless_punishment.is_none()
                 && state.pending_player_scope_unless_payment.is_none()

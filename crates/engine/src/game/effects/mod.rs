@@ -20036,16 +20036,25 @@ pub(crate) fn retire_unmade_recipient_choice(state: &mut GameState) -> bool {
         WaitingFor::ChooseObjectsSelection { .. } => state
             .active_ability_continuation()
             .is_some_and(|parked| deal_damage::awaits_resolution_recipient_choice(&parked.chain)),
+        WaitingFor::DamageSourceChoice { .. } => true,
         _ => false,
     };
     if !asks {
         return false;
     }
+    let asks_for_damage_source = matches!(state.waiting_for, WaitingFor::DamageSourceChoice { .. });
     let empty_result = ForwardedResultContext::from_object_ids(state, &[]);
     let Some(frame) = state.active_ability_continuation_frame_mut() else {
         return false;
     };
-    let chain = frame.pending.chain.as_mut();
+    let mut chain = frame.pending.chain.as_mut();
+    // CR 609.7a: the instruction about "a source of your choice" can be parked behind others.
+    while asks_for_damage_source && !reads_chosen_damage_source(&chain.effect) {
+        let Some(next) = chain.sub_ability.as_deref_mut() else {
+            return false;
+        };
+        chain = next;
+    }
     chain.effect = Effect::TargetOnly {
         target: TargetFilter::None,
     };
@@ -20060,6 +20069,19 @@ pub(crate) fn retire_unmade_recipient_choice(state: &mut GameState) -> bool {
     }
     chain.context.forwarded_result_context = Some(Box::new(empty_result));
     true
+}
+
+fn reads_chosen_damage_source(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::PreventDamage {
+            damage_source_filter: Some(TargetFilter::ChosenDamageSource { .. }),
+            ..
+        } | Effect::CreateDamageReplacement {
+            source_filter: Some(TargetFilter::ChosenDamageSource { .. }),
+            ..
+        }
+    )
 }
 
 fn open_resolution_object_choice(state: &GameState) -> Option<&ResolvedAbility> {

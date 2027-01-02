@@ -1,5 +1,5 @@
-//! CR 608.2m + CR 117.2e + CR 800.4a: a player leaves the game while their own spell or ability
-//! is part-way through resolving and waits on a choice of theirs. The choice ends, the
+//! CR 608.2m + CR 117.2e + CR 800.4a: a player leaves the game while a spell or ability, mostly
+//! their own, is part-way through resolving and waits on a choice of theirs. The choice ends, the
 //! remaining instructions are followed, and only then does a player get priority; the player who
 //! left is never asked again.
 //!
@@ -42,6 +42,16 @@ const INNOCENT_BLOOD: &str = "Each player sacrifices a creature of their choice.
 const COMMANDEER: &str = "You may exile two blue cards from your hand rather than pay this spell's mana cost.\nGain control of target noncreature spell. You may choose new targets for it. (If that spell is an artifact, enchantment, or planeswalker, the permanent enters under your control.)";
 const REVERBERATE: &str =
     "Copy target instant or sorcery spell. You may choose new targets for the copy.";
+
+const SMALLPOX: &str = "Each player loses 1 life, discards a card, sacrifices a creature of their choice, then sacrifices a land of their choice.";
+const CATACLYSM: &str = "Each player chooses from among the permanents they control an artifact, a creature, an enchantment, and a land, then sacrifices the rest.";
+const FADE_AWAY: &str =
+    "For each creature, its controller sacrifices a permanent of their choice unless they pay {1}.";
+const EVENTIDES_SHADOW: &str = "Remove any number of counters from among permanents on the battlefield. You draw cards and lose life equal to the number of counters removed this way.";
+const RHYSTIC_STUDY: &str =
+    "Whenever an opponent casts a spell, you may draw a card unless that player pays {1}.";
+const CONTACT_OTHER_PLANE: &str = "Roll a d20.\n1—9 | Draw two cards.\n10—19 | Scry 2, then draw two cards.\n20 | Scry 3, then draw three cards.";
+const ABUNDANCE: &str = "If you would draw a card, you may instead choose land or nonland and reveal cards from the top of your library until you reveal a card of the chosen kind. Put that card into your hand and put all other cards revealed this way on the bottom of your library in any order.";
 
 /// Synthetic: the effect of Bontu the Glorified's ability without its cost.
 const SCRY_THEN_DRAIN: &str = "Scry 1. Each opponent loses 1 life and you gain 1 life.";
@@ -247,6 +257,7 @@ const ROWS: &[Row] = &[
     row("Contentious Plan", CONTENTIOUS_PLAN, 0, "ProliferateChoice"),
     row("Zimone's Hypothesis", ZIMONES_HYPOTHESIS, 0, "OptionalEffectChoice"),
     row("Zimone's Hypothesis", ZIMONES_HYPOTHESIS, 1, "ChooseFromZoneChoice"),
+    row("Eventide's Shadow", EVENTIDES_SHADOW, 0, "RemoveCountersChoice"),
     // Synthetic from here on.
     drains(row("Drain", SCRY_THEN_DRAIN, 0, "ScryChoice")),
     drains(row(
@@ -290,6 +301,18 @@ const ROWS: &[Row] = &[
         "You may draw a card. Each opponent loses 1 life.",
         0,
         "OptionalEffectChoice",
+    )),
+    drains(row(
+        "Duel",
+        "Clash with an opponent. Each opponent loses 1 life.",
+        0,
+        "ClashChooseOpponent",
+    )),
+    drains(row(
+        "Quest",
+        "You may search your library and/or graveyard for a card named La, reveal it, and put it into your hand. If you search your library this way, shuffle. Each opponent loses 1 life.",
+        1,
+        "ChooseOneOfBranch",
     )),
     // "If you do" is not satisfied by an action nobody took.
     row(
@@ -479,6 +502,8 @@ fn the_active_player_gets_priority_after_the_resolution() {
     }
 }
 
+const DEFLECTING_PALM: &str = "The next time a source of your choice would deal damage to you this turn, prevent that damage. If damage is prevented this way, Deflecting Palm deals that much damage to that source's controller.";
+
 /// P0 casts `spell` and P1 takes it with Commandeer; then it asks P1.
 fn steal(scenario: GameScenario, spell: ObjectId, commandeer: ObjectId) -> GameRunner {
     let mut runner = scenario.build();
@@ -512,7 +537,27 @@ fn a_stolen_spell_goes_on_for_its_caster() {
     for (name, text, answered, asks, drawn) in [
         ("Preordain", PREORDAIN, 0, "ScryChoice", 1),
         ("Ponder", PONDER, 1, "OptionalEffectChoice", 1),
-        ("Spread", "Proliferate.", 0, "ProliferateChoice", 0),
+        (
+            "Contentious Plan",
+            CONTENTIOUS_PLAN,
+            0,
+            "ProliferateChoice",
+            1,
+        ),
+        (
+            "Spread",
+            "Proliferate. Each opponent loses 1 life.",
+            0,
+            "ProliferateChoice",
+            0,
+        ),
+        (
+            "Deflecting Palm",
+            DEFLECTING_PALM,
+            0,
+            "DamageSourceChoice",
+            0,
+        ),
     ] {
         let mut scenario = board(3);
         let spell = free_spell(&mut scenario, P0, name, text);
@@ -527,6 +572,7 @@ fn a_stolen_spell_goes_on_for_its_caster() {
         let events = concede(&mut runner, P1);
 
         assert_eq!(hand(&runner, P0), cards + drawn, "{name}: P0 draws");
+        assert_eq!(runner.life(P0), 20, "{name}: P0 is no opponent of P0");
         assert_eq!(runner.state().objects[&spell].zone, Zone::Graveyard);
         let resolved = events
             .iter()
@@ -934,4 +980,285 @@ fn a_survivors_question_stays_open() {
     assert_eq!(runner.state().waiting_for.acting_player(), Some(P2));
     answer(&mut runner);
     assert_finished(&mut runner, P1, "Innocent Blood");
+}
+
+/// P0, P1 and P2 each control four Mountains besides their creatures.
+fn add_lands(scenario: &mut GameScenario) {
+    for player in [P0, P1, P2] {
+        for _ in 0..4 {
+            scenario.add_land_from_oracle(player, "Mountain", "{T}: Add {R}.");
+        }
+    }
+}
+
+fn permanents(runner: &GameRunner, player: PlayerId) -> usize {
+    let state = runner.state();
+    let controlled = |id: &&ObjectId| state.objects[*id].controller == player;
+    state.battlefield.iter().filter(controlled).count()
+}
+
+/// CR 101.4 + CR 608.2m: P0's spell asks each player. Whoever leaves at their own question, the
+/// players after them are asked next, with no priority in between, and lose what the spell says.
+#[test]
+fn each_player_choices_go_on_without_the_player_who_left() {
+    // The questions before that of the player who leaves; what each other player has left.
+    for (name, text, leaver, answered, asks, kept) in [
+        ("Smallpox", SMALLPOX, P0, 0, "DiscardChoice", 4),
+        ("Smallpox", SMALLPOX, P1, 1, "DiscardChoice", 4),
+        ("Smallpox", SMALLPOX, P2, 5, "EffectZoneChoice", 4),
+        ("Cataclysm", CATACLYSM, P0, 0, "CategoryChoice", 2),
+        ("Cataclysm", CATACLYSM, P1, 1, "CategoryChoice", 2),
+        ("Cataclysm", CATACLYSM, P2, 2, "CategoryChoice", 2),
+    ] {
+        let label = format!("{name}, {leaver:?} leaves at question {answered}");
+        let mut scenario = board(3);
+        add_lands(&mut scenario);
+        let spell = free_spell(&mut scenario, P0, name, text);
+        let mut runner = scenario.build();
+        drop(runner.cast(spell).commit());
+        to_question(&mut runner);
+        for _ in 0..answered {
+            answer(&mut runner);
+        }
+        assert_eq!(prompt(&runner), asks, "{label}");
+        assert_eq!(runner.state().waiting_for.acting_player(), Some(leaver));
+
+        concede(&mut runner, leaver);
+
+        while !matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            answer(&mut runner);
+        }
+        for player in [P0, P1, P2].into_iter().filter(|player| *player != leaver) {
+            assert_eq!(permanents(&runner, player), kept, "{label}: {player:?}");
+        }
+        let active = if leaver == P0 { P1 } else { P0 };
+        assert_finished(&mut runner, active, &label);
+    }
+}
+
+/// CR 800.4f: P0 leaves when Fade Away asks whether they pay for their first creature. Nothing
+/// more is asked of them, and each other player pays for neither of their two creatures.
+#[test]
+fn an_unless_cost_of_a_player_who_left_is_not_paid() {
+    let mut scenario = board(3);
+    add_lands(&mut scenario);
+    let spell = free_spell(&mut scenario, P0, "Fade Away", FADE_AWAY);
+    let mut runner = scenario.build();
+    drop(runner.cast(spell).commit());
+    to_question(&mut runner);
+    assert_eq!(prompt(&runner), "UnlessPayment");
+    assert_eq!(runner.state().waiting_for.acting_player(), Some(P0));
+
+    concede(&mut runner, P0);
+
+    loop {
+        match runner.state().waiting_for {
+            WaitingFor::Priority { .. } => break,
+            WaitingFor::UnlessPayment { player, .. } => {
+                act(
+                    &mut runner,
+                    player,
+                    GameAction::PayUnlessCost { pay: false },
+                );
+            }
+            _ => answer(&mut runner),
+        }
+    }
+    for player in [P1, P2] {
+        assert_eq!(permanents(&runner, player), 4, "{player:?}");
+    }
+    assert_finished(&mut runner, P1, "Fade Away");
+}
+
+/// CR 800.4f: P1's Rhystic Study asks P0 to pay {1}, and P0 leaves. The cost is not paid, so P1
+/// draws, and P2's ability (synthetic) sees that one card once.
+#[test]
+fn a_survivor_gets_what_the_departed_player_did_not_pay_to_stop() {
+    let mut scenario = board(3);
+    add_lands(&mut scenario);
+    scenario.add_enchantment_from_oracle(P1, "Rhystic Study", RHYSTIC_STUDY);
+    let watcher = "Whenever an opponent draws a card, you gain 1 life.";
+    scenario.add_enchantment_from_oracle(P2, "Watcher", watcher);
+    let spell = free_spell(&mut scenario, P0, "Opt", OPT);
+    let mut runner = scenario.build();
+    drop(runner.cast(spell).commit());
+    to_question(&mut runner);
+    while runner.state().waiting_for.acting_player() == Some(P1) {
+        answer(&mut runner);
+    }
+    assert_eq!(prompt(&runner), "UnlessPayment");
+    let cards = hand(&runner, P1);
+
+    concede(&mut runner, P0);
+
+    while !(runner.state().stack.is_empty()
+        && matches!(runner.state().waiting_for, WaitingFor::Priority { .. }))
+    {
+        if matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            pass(&mut runner);
+        } else {
+            answer(&mut runner);
+        }
+    }
+    assert_eq!(hand(&runner, P1), cards + 1, "P1 draws");
+    assert_eq!(runner.life(P2), 21, "one life for the one card");
+    assert_finished(&mut runner, P1, "Rhystic Study");
+}
+
+/// CR 706.3a: the question is Abundance's, asked from inside the results of P0's die roll.
+#[test]
+fn a_draw_inside_a_die_roll_ends() {
+    let mut scenario = board(3);
+    scenario.add_enchantment_from_oracle(P0, "Abundance", ABUNDANCE);
+    let spell = free_spell(
+        &mut scenario,
+        P0,
+        "Contact Other Plane",
+        CONTACT_OTHER_PLANE,
+    );
+    let mut runner = scenario.build();
+    drop(runner.cast(spell).commit());
+    to_question(&mut runner);
+    while prompt(&runner) != "NamedChoice" {
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ) {
+            act(&mut runner, P0, GameAction::ChooseReplacement { index: 0 });
+        } else {
+            answer(&mut runner);
+        }
+    }
+    concede(&mut runner, P0);
+    assert_finished(&mut runner, P1, "Contact Other Plane");
+}
+
+/// CR 701.55d: each opponent of P0 chooses in turn. The one who leaves chooses nothing, the other
+/// still chooses, and the instruction after the choices is followed once. Synthetic text.
+#[test]
+fn a_villainous_choice_goes_on_to_the_next_opponent() {
+    for leaver in [P1, P2] {
+        let mut scenario = board(3);
+        let text = "Each opponent faces a villainous choice — That player loses 1 life, or that player loses 2 life. You gain 1 life.";
+        let spell = free_spell(&mut scenario, P0, "Ultimatum", text);
+        let mut runner = scenario.build();
+        drop(runner.cast(spell).commit());
+        to_question(&mut runner);
+        let other = if leaver == P1 { P2 } else { P1 };
+        while runner.state().waiting_for.acting_player() == Some(P1) && leaver == P2 {
+            act(&mut runner, P1, GameAction::ChooseBranch { index: 0 });
+        }
+        assert_eq!(prompt(&runner), "ChooseOneOfBranch");
+        assert_eq!(runner.state().waiting_for.acting_player(), Some(leaver));
+        concede(&mut runner, leaver);
+        if leaver == P1 {
+            act(&mut runner, P2, GameAction::ChooseBranch { index: 0 });
+        }
+        assert_eq!(runner.life(other), 19, "{leaver:?} leaves");
+        assert_eq!(runner.life(P0), 21, "{leaver:?} leaves");
+        assert_finished(&mut runner, P0, "Ultimatum");
+    }
+}
+
+/// CR 800.4f + CR 603.2c: P2, the last player Browbeat asks, leaves. P1 draws three cards, and P1's
+/// ability (synthetic) triggers once for each.
+#[test]
+fn an_offer_to_every_player_triggers_once_when_the_last_one_leaves() {
+    let mut scenario = board(3);
+    add_lands(&mut scenario);
+    let watcher = "Whenever a player draws a card, you gain 1 life.";
+    scenario.add_enchantment_from_oracle(P1, "Watcher", watcher);
+    let text = "Any player may have Browbeat deal 5 damage to them. If no one does, target player draws three cards.";
+    let spell = free_spell(&mut scenario, P0, "Browbeat", text);
+    let mut runner = scenario.build();
+    drop(runner.cast(spell).target_player(P1).commit());
+    to_question(&mut runner);
+    for player in [P0, P1] {
+        assert_eq!(runner.state().waiting_for.acting_player(), Some(player));
+        act(
+            &mut runner,
+            player,
+            GameAction::DecideOptionalEffect { accept: false },
+        );
+    }
+    assert_eq!(prompt(&runner), "OpponentMayChoice");
+    let cards = hand(&runner, P1);
+
+    concede(&mut runner, P2);
+
+    while !runner.state().stack.is_empty() {
+        pass(&mut runner);
+    }
+    assert_eq!(hand(&runner, P1), cards + 3, "nobody took the damage");
+    assert_eq!(runner.life(P1), 23, "one life for each card");
+    assert_finished(&mut runner, P0, "Browbeat");
+}
+
+/// CR 701.30c: whichever clashing player leaves while the revealed cards are placed, before or
+/// after their own answer, the other still puts their own card on the bottom. Synthetic text.
+#[test]
+fn a_clash_places_the_remaining_players_card() {
+    for (leaver, answers_first) in [(P0, false), (P1, false), (P0, true)] {
+        let mut scenario = board(3);
+        let text = "Clash with an opponent. Each opponent loses 1 life.";
+        let spell = free_spell(&mut scenario, P0, "Duel", text);
+        let mut runner = scenario.build();
+        drop(runner.cast(spell).commit());
+        to_question(&mut runner);
+        act(
+            &mut runner,
+            P0,
+            GameAction::ChooseClashOpponent { opponent: P1 },
+        );
+        let stays = if leaver == P0 { P1 } else { P0 };
+        let card = runner.state().players[usize::from(stays.0)].library[0];
+        let mut left = false;
+        while prompt(&runner) == "ClashCardPlacement" {
+            let asked = runner.state().waiting_for.acting_player().unwrap();
+            if !left && (asked == leaver) != answers_first {
+                concede(&mut runner, leaver);
+                left = true;
+            } else {
+                act(
+                    &mut runner,
+                    asked,
+                    GameAction::ChooseTopOrBottom { top: false },
+                );
+            }
+        }
+        assert!(left, "{leaver:?} left during the clash");
+        let gone = &runner.state().players[usize::from(leaver.0)].library;
+        assert!(gone.is_empty(), "no card returns to {leaver:?}'s library");
+        let library = &runner.state().players[usize::from(stays.0)].library;
+        assert_eq!(
+            library.last(),
+            Some(&card),
+            "{stays:?}'s card, {leaver:?} left"
+        );
+        assert_finished(&mut runner, stays, "Duel");
+    }
+}
+
+/// CR 608.2c: P0 leaves while ordering the revealed cards of Sword-Point Diplomacy. The sentence
+/// after the printed text (synthetic) is still followed.
+#[test]
+fn a_repeated_instruction_ends_without_the_player_who_orders_it() {
+    let text = "Reveal the top three cards of your library. For each of those cards, put that card into your hand unless any opponent pays 3 life. Then exile the rest. Each opponent loses 1 life.";
+    let mut scenario = board(3);
+    let spell = free_spell(&mut scenario, P0, "Sword-Point Diplomacy", text);
+    let mut runner = scenario.build();
+    drop(runner.cast(spell).commit());
+    to_question(&mut runner);
+    assert_eq!(prompt(&runner), "MemberOrderChoice");
+
+    concede(&mut runner, P0);
+
+    for _ in 0..12 {
+        if prompt(&runner) == "UnlessPayment" {
+            let asked = runner.state().waiting_for.acting_player().unwrap();
+            act(&mut runner, asked, GameAction::PayUnlessCost { pay: false });
+        }
+    }
+    assert_eq!((runner.life(P1), runner.life(P2)), (19, 19));
+    assert_finished(&mut runner, P1, "Sword-Point Diplomacy");
 }

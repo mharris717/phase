@@ -141,7 +141,7 @@ use crate::game::deck_loading::{AcceptedLimitedRegistration, DeckList};
 /// and Mages' Contest also require targets (CR 601.2c). Earlier recordings
 /// skipped bidding and cast these spells without targets. `ReplayPlayer`
 /// rejects them at the first changed cast, offer, priority stop, or bid.
-/// Version 25 finishes a player's own spell or ability when they leave the game at one of
+/// Version 25 finishes a spell or ability when the player it asks leaves the game at one of
 /// its choices: the choice ends unmade and the remaining instructions are followed before
 /// anyone gets priority (CR 608.2c, CR 117.2e, CR 800.4a), which the active player then gets
 /// (CR 117.3b). Earlier formats gave another player priority first, and could ask the player who

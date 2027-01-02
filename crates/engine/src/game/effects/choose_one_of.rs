@@ -177,6 +177,69 @@ pub(crate) fn resume_pending(state: &mut GameState, _events: &mut Vec<GameEvent>
     );
 }
 
+/// CR 701.55d + CR 800.4a: the player asked for a branch has left the game and chooses none.
+/// The players after them are asked; after the last one the instructions that follow are carried
+/// out, as after a chosen branch.
+pub(crate) fn pass_over_departed_chooser(
+    state: &mut GameState,
+    prompt: WaitingFor,
+    events: &mut Vec<GameEvent>,
+) -> Result<(), EffectError> {
+    let WaitingFor::ChooseOneOfBranch {
+        controller,
+        source_id,
+        branches,
+        parent_occurrences,
+        context,
+        continuation,
+        replacement_applied,
+        remaining_players,
+        trigger_context,
+        ..
+    } = prompt
+    else {
+        return Ok(());
+    };
+    if !remaining_players.is_empty() {
+        prompt_next(
+            state,
+            PromptRequest {
+                controller,
+                source_id,
+                branches,
+                parent_occurrences,
+                context,
+                continuation,
+                replacement_applied,
+                players: remaining_players,
+                trigger_context,
+            },
+        );
+        return Ok(());
+    }
+    let Some(mut continuation) = continuation else {
+        return Ok(());
+    };
+    // CR 701.23a: a choice of zones is part of the search, which is not made without them.
+    if branches
+        .iter()
+        .any(|zones| super::search_library::with_chosen_zones(&continuation, zones).is_some())
+    {
+        let Some(after_the_search) = continuation.sub_ability.take() else {
+            return Ok(());
+        };
+        continuation = after_the_search;
+    }
+    let trigger_snapshot = trigger_context
+        .as_ref()
+        .map(|ctx| super::super::triggers::push_resolving_trigger_context(state, ctx));
+    let result = super::resolve_ability_chain(state, &continuation, events, 1);
+    if let Some(snapshot) = trigger_snapshot {
+        super::super::triggers::restore_trigger_event_context(state, snapshot);
+    }
+    result
+}
+
 pub(crate) struct BranchSelection {
     pub player: PlayerId,
     pub controller: PlayerId,

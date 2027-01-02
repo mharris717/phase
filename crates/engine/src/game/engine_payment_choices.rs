@@ -1150,6 +1150,78 @@ pub(super) fn handle_unless_payment_choose_cost(
     }
 }
 
+/// CR 800.4f + CR 118.12a: the open question is an "unless" cost, or the cards or permanents it is
+/// paid with, and the player asked to pay has left the game. The cost is not paid.
+pub(super) fn leave_unless_cost_unpaid(
+    state: &mut GameState,
+    waiting_for: WaitingFor,
+    events: &mut Vec<GameEvent>,
+) -> Result<ActionResult, EngineError> {
+    use crate::types::actions::UnlessCostBranch;
+    let declined = |player, pending_effect, trigger_event| WaitingFor::UnlessPayment {
+        player,
+        cost: AbilityCost::Mana {
+            cost: ManaCost::zero(),
+        },
+        pending_effect,
+        trigger_event,
+        effect_description: None,
+        remaining: Vec::new(),
+        affected_object: None,
+        repeat: None,
+    };
+    let unpaid = match waiting_for {
+        WaitingFor::UnlessPaymentChooseCost { .. } => {
+            return handle_unless_payment_choose_cost(
+                state,
+                waiting_for,
+                UnlessCostBranch::Decline,
+                events,
+            );
+        }
+        WaitingFor::WardDiscardChoice {
+            player,
+            pending_effect,
+            trigger_event,
+            ..
+        }
+        | WaitingFor::WardSacrificeChoice {
+            player,
+            pending_effect,
+            trigger_event,
+            ..
+        } => declined(player, pending_effect, trigger_event),
+        WaitingFor::UnlessBounceChoice {
+            player,
+            pending_effect,
+            ..
+        } => declined(player, pending_effect, None),
+        // CR 118.12a: the players still to be asked are.
+        WaitingFor::UnlessBlightChoice {
+            player,
+            cost,
+            pending_effect,
+            trigger_event,
+            effect_description,
+            remaining,
+            affected_object,
+            ..
+        } => WaitingFor::UnlessPayment {
+            player,
+            cost,
+            pending_effect,
+            trigger_event,
+            effect_description,
+            remaining,
+            affected_object,
+            repeat: None,
+        },
+        other => other,
+    };
+    state.set_waiting_for(unpaid.clone());
+    handle_unless_payment(state, unpaid, false, events)
+}
+
 fn pay_top_library_exile_cost(
     state: &mut GameState,
     player: PlayerId,

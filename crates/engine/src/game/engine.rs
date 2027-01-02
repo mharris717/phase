@@ -4269,7 +4269,7 @@ fn finish_departed_players_questions(state: &mut GameState, result: &mut ActionR
     let mut ended = Vec::new();
     while engine_resolution_choices::departed_question_is_open(state) {
         let position = (state.waiting_for.clone(), state.resolution_stack.clone());
-        let scan_from = result.events.len();
+        let mut scan_from = result.events.len();
         if ended.len() == LIMIT || ended.contains(&position) {
             tracing::error!(
                 waiting_for = ?state.waiting_for,
@@ -4285,7 +4285,7 @@ fn finish_departed_players_questions(state: &mut GameState, result: &mut ActionR
             });
         } else {
             ended.push(position);
-            engine_resolution_choices::end_departed_question(state, &mut result.events);
+            scan_from = engine_resolution_choices::end_departed_question(state, &mut result.events);
         }
         if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
             settle_owed_boundary_after_departure(state, &mut result.events, scan_from, None);
