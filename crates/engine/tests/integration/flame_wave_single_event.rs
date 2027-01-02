@@ -15,12 +15,13 @@ use engine::database::{CardDatabase, ComboTable};
 use engine::game::ability_utils::declared_targets_in_chain;
 use engine::game::deck_loading::{DeckList, PlayerDeckList};
 use engine::game::effects::search_library::is_zone_choice;
+use engine::game::effects::stack_reach::stack_entry_node_reach;
 use engine::game::engine::apply;
 use engine::game::object_reads::Reader;
 use engine::game::replay::{reconstruct_initial_state, ReplayError, ReplayPlayer};
 use engine::game::scenario::{CastOutcome, GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
-use engine::types::ability::TargetRef;
+use engine::types::ability::{Effect, TargetRef};
 use engine::types::actions::{DebugAction, GameAction, MulliganChoice};
 use engine::types::card_type::CoreType;
 use engine::types::counter::CounterType;
@@ -929,6 +930,126 @@ fn a_sweep_before_a_turn_change_in_its_own_action_is_refused() {
             replay_as(STACK_EXIT_EXILE_FORMAT_VERSION, log, initial)
                 .expect("no target-player sweep");
         }
+    }
+}
+
+/// CR 603.3c: a modal trigger is on the stack before its mode is chosen, and the chosen mode is
+/// then written onto its entry. The sweep is refused, the other mode replays. Synthetic card.
+#[test]
+fn a_sweep_chosen_as_a_triggers_mode_is_refused() {
+    for mode in [0, 1] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let spell = scenario
+            .add_creature_to_hand_from_oracle(
+                P0,
+                "Synthetic Sweeper",
+                2,
+                2,
+                "When this creature enters, choose one —\n• This creature deals 3 damage to target player and each creature that player controls.\n• Target player gains 3 life.",
+            )
+            .id();
+        let bear = scenario.add_vanilla(P1, 2, 2);
+        let mut runner = scenario.build();
+        let initial = runner.state().clone();
+        let cast = cast_action(&initial, spell);
+        let (log, _) = record(&mut runner, cast, |state| match &state.waiting_for {
+            WaitingFor::AbilityModeChoice { .. } => Some(GameAction::SelectModes {
+                indices: vec![mode],
+            }),
+            WaitingFor::TriggerTargetSelection { .. } => Some(GameAction::ChooseTarget {
+                target: Some(TargetRef::Player(P1)),
+            }),
+            WaitingFor::Priority { .. } if !state.stack.is_empty() => {
+                Some(GameAction::PassPriority)
+            }
+            WaitingFor::Priority { .. } => None,
+            other => panic!("unexpected prompt: {other:?}"),
+        });
+        let state = runner.state();
+        if mode == 0 {
+            assert_eq!(state.players[1].life, 17);
+            assert_eq!(state.objects[&bear].zone, Zone::Graveyard);
+            assert_refused_for_its_sweep(log, initial);
+        } else {
+            assert_eq!(state.players[1].life, 23);
+            replay_as(STACK_EXIT_EXILE_FORMAT_VERSION, log, initial)
+                .expect("no target-player sweep");
+        }
+    }
+}
+
+/// CR 608.2h + CR 702.16e: Spark Double as Chandra, Pyrogenius pays all its loyalty and is a blue
+/// Spark Double in the graveyard while its ability waits on the stack. The forecast reads the red
+/// planeswalker that deals the damage, for the sweep and for the damage to one creature.
+#[test]
+fn the_forecast_of_a_departed_copys_damage_reads_it_as_it_left() {
+    let db = shared_card_db().expect("integration card fixture");
+    for (ability_index, loyalty_change) in [(1, -3), (2, 4)] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let pyrogenius = scenario.add_real_card(P0, "Chandra, Pyrogenius", Zone::Battlefield, db);
+        let spark = scenario.add_real_card(P0, "Spark Double", Zone::Hand, db);
+        let from_red = scenario.add_real_card(P1, "Silver Knight", Zone::Battlefield, db);
+        let from_blue = scenario.add_real_card(P1, "Nacatl Outlander", Zone::Battlefield, db);
+        scenario.with_mana_pool(P0, mana(ManaType::Blue, 4));
+        let mut runner = scenario.build();
+        let cast = cast_action(runner.state(), spark);
+        runner.act(cast).expect("cast Spark Double");
+        runner.pass_both_players();
+        for answer in [
+            GameAction::ChooseReplacement { index: 0 },
+            GameAction::ChooseTarget {
+                target: Some(TargetRef::Object(pyrogenius)),
+            },
+            GameAction::Debug(DebugAction::ModifyCounters {
+                object_id: spark,
+                counter_type: CounterType::Loyalty,
+                delta: loyalty_change,
+            }),
+            GameAction::ActivateAbility {
+                source_id: spark,
+                ability_index,
+                payment_mode: CastPaymentMode::Auto,
+            },
+        ] {
+            runner.act(answer).expect("a legal action");
+        }
+        let (target, expected) = match ability_index {
+            1 => {
+                let creature = TargetRef::Object(from_blue);
+                (creature.clone(), vec![creature])
+            }
+            _ => {
+                let player = TargetRef::Player(P1);
+                (player.clone(), vec![player, TargetRef::Object(from_blue)])
+            }
+        };
+        runner
+            .act(GameAction::ChooseTarget {
+                target: Some(target),
+            })
+            .expect("a legal target");
+
+        let state = runner.state();
+        assert_eq!(state.objects[&spark].zone, Zone::Graveyard);
+        assert_eq!(state.objects[&spark].name, "Spark Double");
+        let entry = state.stack.back().expect("the loyalty ability");
+        let forecast: Vec<TargetRef> = stack_entry_node_reach(state, entry)
+            .into_iter()
+            .filter(|reach| !matches!(reach.node.effect, Effect::TargetOnly { .. }))
+            .flat_map(|reach| reach.acted_on)
+            .collect();
+        assert_eq!(forecast.len(), expected.len(), "{forecast:?}");
+        assert!(
+            expected.iter().all(|hit| forecast.contains(hit)),
+            "{forecast:?}"
+        );
+
+        runner.resolve_top();
+        let state = runner.state();
+        assert_eq!(state.objects[&from_red].zone, Zone::Battlefield);
+        assert_eq!(state.objects[&from_blue].zone, Zone::Graveyard);
     }
 }
 

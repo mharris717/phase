@@ -1343,7 +1343,37 @@ fn reject_pre_target_sweep_recording(
             ResolvedRulesCommand::StackEntryFinalize(finalize) => {
                 Some(finalize.resulting_kind.as_ref())
             }
-            _ => None,
+            // CR 603.3c: the mode chosen for a trigger is written onto its entry this way.
+            ResolvedRulesCommand::StackEntryEdit(edit) => Some(&edit.resulting.kind),
+            ResolvedRulesCommand::ManaInsert(_)
+            | ResolvedRulesCommand::ManaSpend(_)
+            | ResolvedRulesCommand::PlayerEdit(_)
+            | ResolvedRulesCommand::ObjectEdit(_)
+            | ResolvedRulesCommand::ObjectCounter(_)
+            | ResolvedRulesCommand::ObjectTransform(_)
+            | ResolvedRulesCommand::Attachment(_)
+            | ResolvedRulesCommand::DelayedTriggerInstall(_)
+            | ResolvedRulesCommand::ContinuousEffect(_)
+            | ResolvedRulesCommand::CombatMembership(_)
+            | ResolvedRulesCommand::ControllerOverride(_)
+            | ResolvedRulesCommand::ObjectProvenance(_)
+            | ResolvedRulesCommand::ObjectCease(_)
+            | ResolvedRulesCommand::PlayerLeave(_)
+            | ResolvedRulesCommand::TokenCreation(_)
+            | ResolvedRulesCommand::Information(_)
+            | ResolvedRulesCommand::LedgerEdit(_)
+            | ResolvedRulesCommand::LibraryShuffle(_)
+            | ResolvedRulesCommand::RandomDraw(_)
+            | ResolvedRulesCommand::ZoneChange(_)
+            | ResolvedRulesCommand::FrameTransition(_)
+            | ResolvedRulesCommand::PromptTransition(_)
+            | ResolvedRulesCommand::TriggerCollection(_)
+            | ResolvedRulesCommand::UncommittedTriggerRemoval(_)
+            | ResolvedRulesCommand::StackRemoval(_)
+            | ResolvedRulesCommand::ZoneRecord(_)
+            | ResolvedRulesCommand::ManaPoolEdit(_)
+            | ResolvedRulesCommand::CopyCreation(_)
+            | ResolvedRulesCommand::LibraryArrangement(_) => None,
         })
         .filter_map(StackEntryKind::ability)
         .any(sweeps_target_player);

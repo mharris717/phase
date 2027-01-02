@@ -8849,9 +8849,13 @@ pub fn division_source_has_deathtouch(state: &GameState, scope: &DistributionSco
 
 /// CR 120.2b: the objects that may deal a `DealDamage` or `DamageAll` node's damage:
 /// the one its resolver binds for a single-source node, and every source target of
-/// a multi-source `DealDamage`. Shared with `stack_reach`, which proposes the node's
-/// damage events from them.
-pub(super) fn damage_sources(state: &GameState, ability: &ResolvedAbility) -> Vec<ObjectId> {
+/// a multi-source `DealDamage`. Each comes with the incarnation that deals the damage, since
+/// a departed source deals it as it last existed (CR 608.2h). Shared with `stack_reach`, which
+/// proposes the node's damage events from them.
+pub(super) fn damage_sources(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> Vec<(ObjectId, Option<u64>)> {
     let damage_source = match &ability.effect {
         Effect::DealDamage {
             damage_source: Some(DamageSource::EachTarget),
@@ -8860,7 +8864,10 @@ pub(super) fn damage_sources(state: &GameState, ability: &ResolvedAbility) -> Ve
         } => {
             return each_target_damage_split(state, ability, target)
                 .map(|(_, sources)| sources)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| live_damage_source(state, id))
+                .collect();
         }
         Effect::DealDamage { damage_source, .. } | Effect::DamageAll { damage_source, .. } => {
             damage_source
@@ -8868,9 +8875,15 @@ pub(super) fn damage_sources(state: &GameState, ability: &ResolvedAbility) -> Ve
         _ => return Vec::new(),
     };
     single_damage_source(state, ability, *damage_source)
-        .map(|ctx| ctx.source_id)
+        .map(|ctx| (ctx.source_id, ctx.source_incarnation))
         .into_iter()
         .collect()
+}
+
+/// An object that deals damage as it is now, with its incarnation.
+pub(super) fn live_damage_source(state: &GameState, id: ObjectId) -> (ObjectId, Option<u64>) {
+    let incarnation = state.objects.get(&id).map(|object| object.incarnation);
+    (id, incarnation)
 }
 
 /// CR 608.2f: everything a `DamageAll` node deals damage to in its one event, as
@@ -18491,10 +18504,10 @@ Planeswalkers you control have \"[+2]: This planeswalker deals 1 damage to each 
         };
         let player = vec![TargetRef::Player(PlayerId(1))];
         for (damage_source, legal_sources, illegal_sources) in [
-            (None, vec![ObjectId(99)], vec![ObjectId(99)]),
+            (None, vec![(ObjectId(99), None)], vec![(ObjectId(99), None)]),
             (
                 Some(DamageSource::EachTarget),
-                vec![ObjectId(1), ObjectId(2)],
+                vec![(ObjectId(1), None), (ObjectId(2), None)],
                 vec![],
             ),
         ] {
