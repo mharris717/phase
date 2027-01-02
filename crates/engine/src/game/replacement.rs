@@ -15910,37 +15910,77 @@ fn find_applicable_replacements_for_batch(
     // CR 120.4c: a life floor changes what damage that was dealt does to a life
     // total, so it is offered on the life loss that damage results in, where the
     // affected player orders it against other effects on that loss (CR 616.1).
-    if matches!(event, ProposedEvent::Damage { .. }) {
-        candidates.retain(|&rid| life_floor_minimum(state, rid).is_none());
-    }
-    if let ProposedEvent::LifeLoss {
-        player_id,
-        amount,
-        damage_source: DamageResultSource(Some(source_id)),
-        damage_event,
-        ..
-    } = event
-    {
-        let totals = FloorTotals::read(state, *player_id, *damage_event);
-        for (rid, minimum) in life_floors(state, *player_id, *source_id, *amount) {
-            if totals.floor_applies(*amount, minimum)
-                && !event.already_applied(&rid)
-                && !spent_by_event.contains(&rid)
-                && !candidates.contains(&rid)
-            {
-                candidates.push(rid);
+    match event {
+        ProposedEvent::Damage { .. } => {
+            candidates.retain(|&rid| life_floor_minimum(state, rid).is_none());
+        }
+        ProposedEvent::LifeLoss {
+            player_id,
+            amount,
+            damage_source: DamageResultSource(Some(source_id)),
+            damage_event,
+            ..
+        } => {
+            let totals = FloorTotals::read(state, *player_id, *damage_event);
+            for (rid, minimum) in life_floors(state, *player_id, *source_id, *amount) {
+                if totals.floor_applies(*amount, minimum)
+                    && !event.already_applied(&rid)
+                    && !spent_by_event.contains(&rid)
+                    && !candidates.contains(&rid)
+                {
+                    candidates.push(rid);
+                }
             }
         }
+        // A loss no damage causes is outside every floor.
+        ProposedEvent::LifeLoss {
+            damage_source: DamageResultSource(None),
+            ..
+        }
+        | ProposedEvent::ZoneChange { .. }
+        | ProposedEvent::Draw { .. }
+        | ProposedEvent::SearchFound { .. }
+        | ProposedEvent::Scry { .. }
+        | ProposedEvent::Mill { .. }
+        | ProposedEvent::CoinFlip { .. }
+        | ProposedEvent::RollDice { .. }
+        | ProposedEvent::Explore { .. }
+        | ProposedEvent::Connive { .. }
+        | ProposedEvent::Proliferate { .. }
+        | ProposedEvent::LifeGain { .. }
+        | ProposedEvent::AddCounter { .. }
+        | ProposedEvent::RemoveCounter { .. }
+        | ProposedEvent::MoveCounter { .. }
+        | ProposedEvent::CreateToken { .. }
+        | ProposedEvent::TokenEntry { .. }
+        | ProposedEvent::OutsideGameCardEntry { .. }
+        | ProposedEvent::Discard { .. }
+        | ProposedEvent::Tap { .. }
+        | ProposedEvent::Untap { .. }
+        | ProposedEvent::TurnFaceUp { .. }
+        | ProposedEvent::Destroy { .. }
+        | ProposedEvent::Sacrifice { .. }
+        | ProposedEvent::BeginTurn { .. }
+        | ProposedEvent::BeginPhase { .. }
+        | ProposedEvent::ProduceMana { .. }
+        | ProposedEvent::EmptyManaPool { .. }
+        | ProposedEvent::Planeswalk { .. }
+        | ProposedEvent::Attach { .. } => {}
     }
     candidates
 }
 
 pub(crate) fn life_floor_minimum(state: &GameState, rid: ReplacementId) -> Option<i32> {
-    let Some(DamageModification::LifeFloor { minimum }) = damage_modification_for_rid(state, rid)
-    else {
-        return None;
-    };
-    Some(minimum)
+    match damage_modification_for_rid(state, rid)? {
+        DamageModification::LifeFloor { minimum } => Some(minimum),
+        DamageModification::Double
+        | DamageModification::Triple
+        | DamageModification::Plus { .. }
+        | DamageModification::Minus { .. }
+        | DamageModification::PreventionMinus { .. }
+        | DamageModification::SetToSourcePower
+        | DamageModification::SetTo { .. } => None,
+    }
 }
 
 /// CR 120.4c: the life floors guarding `player_id` against `amount` damage from
@@ -16026,6 +16066,7 @@ fn functioning_life_floors(state: &GameState) -> Vec<ReplacementId> {
             .into_iter()
             .flat_map(|bucket| bucket.iter().map(|entry| entry.id))
             .filter(|&rid| {
+                count_replacement_work(|work| work.life_floor_definitions_read += 1);
                 state.objects.get(&rid.source).is_some_and(|host| {
                     host.replacement_definitions
                         .get_by_rid(rid)
@@ -16039,6 +16080,7 @@ fn functioning_life_floors(state: &GameState) -> Vec<ReplacementId> {
     } else {
         active_replacements(state)
             .filter(|(_, host, definition)| {
+                count_replacement_work(|work| work.life_floor_definitions_read += 1);
                 is_life_floor(definition) && replacement_functions_in_zone(host, definition)
             })
             .map(|(index, host, _)| ReplacementId {
@@ -16047,12 +16089,6 @@ fn functioning_life_floors(state: &GameState) -> Vec<ReplacementId> {
             })
             .collect()
     }
-}
-
-/// Whether a life floor that could function is anywhere in the game.
-pub(crate) fn any_life_floor_exists(state: &GameState) -> bool {
-    state.pending_damage_replacements.iter().any(is_life_floor)
-        || !functioning_life_floors(state).is_empty()
 }
 
 /// Whether a life floor has been applied to the event carrying `applied`.
@@ -16078,12 +16114,9 @@ pub(crate) fn shares_life_total(state: &GameState, player: PlayerId, other: Play
             && crate::game::players::teammates(state, player).contains(&other))
 }
 
-/// Every player's total as a damage event begins, kept while a floor exists so
-/// the event's later losses are judged against it.
+/// Every player's total as a damage event begins, so the event's later losses
+/// are judged against it (CR 120.4c).
 pub(crate) fn damage_event_start_life(state: &GameState) -> Vec<(PlayerId, i32)> {
-    if !any_life_floor_exists(state) {
-        return Vec::new();
-    }
     state
         .players
         .iter()
@@ -17421,6 +17454,8 @@ pub struct ReplacementWork {
     pub pause_probes: u64,
     /// Life-floor applicability checks, one per player sharing the total.
     pub life_floor_checks: u64,
+    /// Replacement definitions read while looking for life floors.
+    pub life_floor_definitions_read: u64,
 }
 
 thread_local! {

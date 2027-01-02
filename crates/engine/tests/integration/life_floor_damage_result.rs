@@ -32,6 +32,7 @@ const TAINTED_REMEDY: &str =
     "If an opponent would gain life, that player loses that much life instead.";
 const KAMAHL_PIT_FIGHTER: &str = "Haste (This creature can attack and {T} as soon as it comes under your control.)\n{T}: Kamahl deals 3 damage to any target.";
 const HARMS_WAY: &str = "The next 2 damage that a source of your choice would deal to you and/or permanents you control this turn is dealt to any target instead.";
+const INTERVENTION_PACT: &str = "The next time a source of your choice would deal damage to you this turn, prevent that damage. You gain life equal to the damage prevented this way.\nAt the beginning of your next upkeep, pay {1}{W}{W}. If you don't, you lose the game.";
 const WORSHIP: &str = "If you control a creature, damage that would reduce your life total to less than 1 reduces it to 1 instead.";
 const ALI_FROM_CAIRO: &str =
     "Damage that would reduce your life total to less than 1 reduces it to 1 instead.";
@@ -504,7 +505,8 @@ fn life_floor_doubles_every_gain_of_the_damage_event() {
 
     let events = board.fight(1, true);
 
-    assert_eq!(life_changes(&events, P1), vec![-5, 10, 4]);
+    // The gains are simultaneous: Sunstriker's 2 and Awe Strike's 5, each doubled.
+    assert_eq!(life_changes(&events, P1), vec![-5, 4, 10]);
     assert_eq!(board.runner.life(P1), 11);
 }
 
@@ -847,14 +849,20 @@ fn life_floor_ordering_keeps_the_held_gain_across_a_pause() {
     }
 }
 
-/// A game with no floor on the battlefield asks nothing about floors when damage
-/// costs life.
+/// No floor is checked while none is in play, and a damage event's own life loss
+/// reads only damage replacements from the replacement index, so unrelated
+/// permanents add nothing. (Combat also forecasts whether a hit will ask for a
+/// choice, which walks the board as every such forecast does.)
 #[test]
-fn life_floor_costs_nothing_without_a_floor_in_play() {
-    let checks = |worship_zone: Option<Zone>| {
+fn life_floor_lookup_does_not_grow_with_the_board() {
+    let work = |worship_zone: Option<Zone>, others: usize, combat: bool| {
         let mut scenario = GameScenario::new();
         scenario.at_phase(Phase::PreCombatMain);
         scenario.add_vanilla(P1, 0, 1);
+        let attacker = scenario.add_vanilla(P0, 2, 2);
+        for _ in 0..others {
+            scenario.add_enchantment_from_oracle(P0, "Boon Reflection", BOON_REFLECTION);
+        }
         match worship_zone {
             Some(Zone::Battlefield) => {
                 scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
@@ -869,14 +877,27 @@ fn life_floor_costs_nothing_without_a_floor_in_play() {
         let bolt = scenario.add_bolt_to_hand(P0);
         let mut runner = scenario.build();
         let (_, work) = engine::game::replacement::measure_replacement_work(|| {
-            runner.cast(bolt).target_player(P1).resolve();
+            if combat {
+                attack_p1(&mut runner, &[attacker]);
+            } else {
+                runner.cast(bolt).target_player(P1).resolve();
+            }
         });
-        work.life_floor_checks
+        assert!(runner.life(P1) < 20, "damage was dealt");
+        (work.life_floor_checks, work.life_floor_definitions_read)
     };
 
-    assert_eq!(checks(None), 0);
-    assert_eq!(checks(Some(Zone::Hand)), 0);
-    assert!(checks(Some(Zone::Battlefield)) > 0);
+    assert_eq!(work(None, 5, false), (0, 0));
+    assert_eq!(work(None, 5, true).0, 0);
+    // A floor card in hand is read from the index and found not to function.
+    let in_hand = work(Some(Zone::Hand), 0, false);
+    assert_eq!(in_hand.0, 0);
+    assert_eq!(work(Some(Zone::Hand), 5, false), in_hand);
+    assert_eq!(work(Some(Zone::Hand), 5, true).0, 0);
+    let in_play = work(Some(Zone::Battlefield), 0, false);
+    assert!(in_play.0 > 0);
+    assert_eq!(work(Some(Zone::Battlefield), 5, false), in_play);
+    assert!(work(Some(Zone::Battlefield), 5, true).0 > 0);
 }
 
 /// A lifelink gain that a replacement turns into a loss (Tainted Remedy) is not
@@ -944,4 +965,114 @@ fn life_floor_counts_the_lifelink_of_a_split_hit() {
 
     assert_eq!(runner.life(P1), 18);
     assert_eq!(runner.life(P0), 3);
+}
+
+/// CR 101.4 + CR 616.1: the prevention's gain joins the same ordering as the
+/// lifelink gains, so the active player chooses before the defender does.
+#[test]
+fn prevention_gain_choice_waits_for_the_active_players_lifelink_choice() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let lifelinker = wurmcoil_engine(&mut scenario, P0);
+    let prevented = scenario.add_vanilla(P0, 5, 5);
+    for player in [P0, P1] {
+        scenario.add_enchantment_from_oracle(player, "Boon Reflection", BOON_REFLECTION);
+        scenario.add_enchantment_from_oracle(player, "Leyline of Hope", LEYLINE_OF_HOPE);
+    }
+    scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
+    scenario.add_vanilla(P1, 0, 1);
+    let awe_strike = scenario
+        .add_spell_to_hand_from_oracle(P1, "Awe Strike", true, AWE_STRIKE)
+        .id();
+    scenario.with_life(P0, 20).with_life(P1, 2);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (lifelinker, AttackTarget::Player(P1)),
+            (prevented, AttackTarget::Player(P1)),
+        ])
+        .expect("attack is legal");
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    runner.cast(awe_strike).target_object(prevented).resolve();
+    pass_to_blocks(&mut runner);
+    runner.declare_blockers(&[]).expect("no blocks is legal");
+    runner.combat_damage();
+
+    let mut asked = Vec::new();
+    while let WaitingFor::ReplacementChoice {
+        player, candidates, ..
+    } = runner.state().waiting_for.clone()
+    {
+        asked.push(player);
+        let index = candidates
+            .iter()
+            .position(|candidate| format!("{candidate:?}").contains("Leyline"))
+            .expect("the Leyline is offered");
+        runner
+            .act(GameAction::ChooseReplacement { index })
+            .expect("a listed choice");
+    }
+    runner.combat_damage();
+
+    assert_eq!(asked, vec![P0, P1]);
+    assert_eq!(runner.life(P0), 34);
+    assert_eq!(runner.life(P1), 8);
+}
+
+/// Intervention Pact's gain is part of the damage event like Awe Strike's, and
+/// its next-upkeep payment is still set up: 2 - 6 + 5.
+#[test]
+fn life_floor_counts_the_gain_of_intervention_pact() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let unprevented = scenario.add_vanilla(P0, 10, 10);
+    let prevented = scenario.add_vanilla(P0, 5, 5);
+    scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
+    scenario.add_vanilla(P1, 0, 1);
+    let pact = scenario
+        .add_spell_to_hand_from_oracle(P1, "Intervention Pact", true, INTERVENTION_PACT)
+        .id();
+    scenario.with_life(P1, 2);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (unprevented, AttackTarget::Player(P1)),
+            (prevented, AttackTarget::Player(P1)),
+        ])
+        .expect("attack is legal");
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    runner.cast(pact).resolve();
+    runner
+        .act(GameAction::ChooseDamageSource { source: prevented })
+        .expect("the Pact asks for its source");
+    assert!(runner.state().delayed_triggers.is_empty());
+    pass_to_blocks(&mut runner);
+    runner.declare_blockers(&[]).expect("no blocks is legal");
+    runner.combat_damage();
+
+    assert_eq!(runner.life(P1), 1);
+    assert_eq!(runner.state().delayed_triggers.len(), 1);
+}
+
+/// The forecast of a lifelink source hitting its own floored controller counts
+/// the gain, so it isn't reported lethal.
+#[test]
+fn damage_forecast_counts_the_lifelink_of_a_self_hit() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let source = wurmcoil_engine(&mut scenario, P0);
+    scenario.add_creature_from_oracle(P0, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+    scenario.with_life(P0, 1);
+    let runner = scenario.build();
+
+    let forecast = DivisionDamage::from_source(runner.state(), source)
+        .try_forecast(&TargetRef::Player(P0), 1)
+        .expect("a first probe is within budget");
+
+    assert_eq!(forecast.life_loss, 1);
+    assert!(!forecast.lethal_to_player);
 }
