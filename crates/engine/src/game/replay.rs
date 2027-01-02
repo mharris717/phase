@@ -1436,12 +1436,15 @@ fn resolution_chooser_who_concedes(state: &GameState, action: &GameAction) -> Op
     .then_some(chooser)
 }
 
-/// The offers of an "each player may" instruction. Earlier formats already went on from one
-/// player's to the next one's when a player left.
+/// The questions of an "each player may", a vote or an auction. Earlier formats already went on
+/// from one player's to the next one's when a player left.
 fn offers_a_seat(waiting_for: &WaitingFor) -> bool {
     matches!(
         waiting_for,
-        WaitingFor::OptionalEffectChoice { .. } | WaitingFor::EffectZoneChoice { .. }
+        WaitingFor::OptionalEffectChoice { .. }
+            | WaitingFor::EffectZoneChoice { .. }
+            | WaitingFor::VoteChoice { .. }
+            | WaitingFor::AuctionBid { .. }
     )
 }
 
@@ -5999,6 +6002,38 @@ mod tests {
             let bystander = if active == p2 { p1 } else { p2 };
             replay(bystander, before).expect("a bystander's concession replays");
         }
+    }
+
+    /// CR 701.38a: P1 leaves at their vote for P0's Tyrant's Choice, and P2 is asked next, as in
+    /// earlier formats, so an older recording replays.
+    #[test]
+    fn older_replay_keeps_a_concession_at_a_vote() {
+        let p1 = PlayerId(1);
+        let mut scenario = GameScenario::new_n_player(3, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        let text = "Will of the council — Starting with you, each player votes for death or torture. If death gets more votes, each opponent sacrifices a creature of their choice. If torture gets more votes or the vote is tied, each opponent loses 4 life.";
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(PlayerId(0), "Tyrant's Choice", false, text)
+            .id();
+        let mut runner = scenario.build();
+        drop(runner.cast(spell).commit());
+        while matches!(runner.state().waiting_for, WaitingFor::Priority { .. }) {
+            runner.act(GameAction::PassPriority).expect("a legal pass");
+        }
+        let choice = "torture".to_string();
+        let vote = GameAction::ChooseOption { choice };
+        runner.act(vote).expect("P0 votes");
+        let concession = GameAction::Concede { player_id: p1 };
+        let (live, log) = record_steps(runner.state(), &[(p1, concession)]);
+        assert!(matches!(
+            live.waiting_for,
+            WaitingFor::VoteChoice {
+                player: PlayerId(2),
+                ..
+            }
+        ));
+        let older = replay_at(runner.state(), &log, DEPARTED_CHOICE_FORMAT_VERSION - 1);
+        assert_eq!(older.expect("the older recording replays"), live);
     }
 
     /// P0's Traumatic Critique deals lethal damage to P1, Notion Thief gives P0's draws to P1,

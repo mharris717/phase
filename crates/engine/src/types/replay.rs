@@ -156,7 +156,7 @@ use crate::game::deck_loading::{AcceptedLimitedRegistration, DeckList};
 /// anyone gets priority (CR 608.2c, CR 117.2e, CR 800.4a), which the active player then gets
 /// (CR 117.3b). Earlier formats gave another player priority first, and could ask the player who
 /// left again. `ReplayPlayer` rejects such a recording at the concession, unless it ended the
-/// game or nothing could differ.
+/// game or the result is known to be the same.
 pub const REPLAY_FORMAT_VERSION: u32 = DEPARTED_CHOICE_FORMAT_VERSION;
 
 /// First format version that finishes a resolution whose chooser left before priority is given.
