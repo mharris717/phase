@@ -663,7 +663,8 @@ impl TacticalPolicy for PoisonClockPolicy {
                     }
                     // CR 810.10: each opponent gets its counter individually; teammates' counters share one pool.
                     // CR 614.1: the AI puts each one, so its own replacements can raise it (Vorinclex).
-                    // A lowered count is left to `confirm_lethal`.
+                    // The preview only raises the estimate: a lower count is settled by
+                    // `confirm_lethal` when the estimate reaches lethal.
                     PoisonRecipients::EachOpponent => clock_pools(
                         ctx.state,
                         ctx.ai_player,

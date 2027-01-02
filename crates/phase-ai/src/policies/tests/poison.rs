@@ -1533,9 +1533,10 @@ fn prevented_each_opponent_poison_is_not_lethal_in_two_headed_giant() {
     assert_eq!(delta, 0.0);
 }
 
-/// A sub-lethal estimate is scored without a preview, so it keeps its printed count.
+/// A preview never lowers an estimate, and a sub-lethal one is not resolved on a copy, so
+/// prevented poison still reads as its printed count.
 #[test]
-fn sub_lethal_poison_estimate_is_not_previewed() {
+fn sub_lethal_poison_estimate_keeps_its_printed_count() {
     let (_, reason) = cast_beside(
         FormatConfig::two_headed_giant(),
         4,
