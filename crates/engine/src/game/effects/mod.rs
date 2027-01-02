@@ -19982,6 +19982,15 @@ pub(crate) fn rebind_departed_controllers_instructions(state: &mut GameState) ->
 /// [`rebind_departed_controllers_instructions`] leaves alone, and for any other "you
 /// may" (its options were gathered for the departed player).
 pub(crate) fn rebind_departed_controllers_cast_offer(state: &mut GameState) -> Option<PlayerId> {
+    state
+        .active_optional_effect_frame()
+        .filter(|frame| matches!(frame.ability.effect, Effect::CastFromZone { .. }))?;
+    rebind_departed_controllers_offer(state)
+}
+
+/// [`rebind_departed_controllers_cast_offer`] for any "you may". An offer of another kind is
+/// only declined by its departed player; the instructions after it are the live controller's.
+pub(crate) fn rebind_departed_controllers_offer(state: &mut GameState) -> Option<PlayerId> {
     let entry = state
         .resolving_stack_entry
         .as_ref()
@@ -19989,7 +19998,6 @@ pub(crate) fn rebind_departed_controllers_cast_offer(state: &mut GameState) -> O
     let live = crate::game::stack::resolving_object_controller(state, entry);
     let frame = state.active_optional_effect_frame()?;
     if frame.ability.source_id != entry.source_id
-        || !matches!(frame.ability.effect, Effect::CastFromZone { .. })
         || frame.ability.scoped_player.is_some()
         || frame.parked_poll.is_some()
         || crate::game::players::is_alive(state, frame.ability.controller)
@@ -20016,6 +20024,42 @@ fn rebind_parked_ability_to_live_controller(
     }
     ability.set_controller_recursive(live);
     Some(live)
+}
+
+/// CR 608.2c + CR 609.3: the open choice belongs to the parked instruction itself, which would
+/// ask it again, and the player who was to make it has left the game. The instruction does
+/// nothing: it becomes a choice that named nothing, as when there is no candidate, and the
+/// instructions after it are followed. Returns whether the open choice was of that kind.
+pub(crate) fn retire_unmade_recipient_choice(state: &mut GameState) -> bool {
+    let asks = match state.waiting_for {
+        WaitingFor::ChooseFromZoneChoice { .. } => open_resolution_object_choice(state).is_some(),
+        WaitingFor::ChooseObjectsSelection { .. } => state
+            .active_ability_continuation()
+            .is_some_and(|parked| deal_damage::awaits_resolution_recipient_choice(&parked.chain)),
+        _ => false,
+    };
+    if !asks {
+        return false;
+    }
+    let empty_result = ForwardedResultContext::from_object_ids(state, &[]);
+    let Some(frame) = state.active_ability_continuation_frame_mut() else {
+        return false;
+    };
+    let chain = frame.pending.chain.as_mut();
+    chain.effect = Effect::TargetOnly {
+        target: TargetFilter::None,
+    };
+    chain.target_choice_timing = TargetChoiceTiming::Stack;
+    chain.optional = false;
+    if chain.accepted_counter_placement.take().is_some() {
+        // CR 118.12: an accepted placement that did not happen does not satisfy "if you do".
+        chain.set_optional_effect_performed_recursive(false);
+    }
+    if let Some(next) = chain.sub_ability.as_mut() {
+        next.context.forwarded_result_context = Some(Box::new(empty_result.clone()));
+    }
+    chain.context.forwarded_result_context = Some(Box::new(empty_result));
+    true
 }
 
 fn open_resolution_object_choice(state: &GameState) -> Option<&ResolvedAbility> {

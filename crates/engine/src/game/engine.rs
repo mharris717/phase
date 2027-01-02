@@ -4223,7 +4223,7 @@ fn resolution_waits_on_a_choice(state: &GameState) -> bool {
 ///   `settle_cleanup` checks losses once the discard is done.
 ///
 /// Conceding is its own path and is unaffected.
-fn loss_waits_outside_resolution_choice(state: &GameState) -> bool {
+pub(super) fn loss_waits_outside_resolution_choice(state: &GameState) -> bool {
     let draw_step_draw_pending = state.phase == crate::types::phase::Phase::Draw
         && (state.active_draw_sequence().is_some()
             || !state.pending_team_draw_step.is_empty()
@@ -4251,9 +4251,54 @@ pub(super) fn resolution_waits_on_a_losing_chooser(state: &GameState) -> bool {
         && sba::has_pending_player_loss_sba(state, Some(&state.waiting_for.acting_players()))
 }
 
+/// CR 117.2e + CR 608.2m + CR 800.4a: a resolution goes on after the player it asks has left
+/// the game. End each question that only they could answer, whether it was open when they left
+/// or is asked later, and follow the remaining instructions, until the resolution is finished or
+/// asks a player who is still in the game. Nobody gets priority in between.
+fn finish_departed_players_questions(state: &mut GameState, result: &mut ActionResult) {
+    /// More questions than any resolution asks one player.
+    const LIMIT: usize = 256;
+    let asks_a_departed_player = result
+        .waiting_for
+        .acting_player()
+        .is_some_and(|player| !players::is_alive(state, player));
+    if !asks_a_departed_player {
+        return;
+    }
+    sync_waiting_for(state, &result.waiting_for);
+    let mut ended = Vec::new();
+    while engine_resolution_choices::departed_question_is_open(state) {
+        let position = (state.waiting_for.clone(), state.resolution_stack.clone());
+        let scan_from = result.events.len();
+        if ended.len() == LIMIT || ended.contains(&position) {
+            tracing::error!(
+                waiting_for = ?state.waiting_for,
+                "a resolution asked a departed player the same question again; it was abandoned"
+            );
+            state.resolution_stack.abandon_all_frames();
+            super::stack::abandon_active_resolution_carrier(
+                state,
+                super::lifecycle::DelayedTerminalDisposition::Eliminated,
+            );
+            state.set_waiting_for(WaitingFor::Priority {
+                player: living_priority_seat(state),
+            });
+        } else {
+            ended.push(position);
+            engine_resolution_choices::end_departed_question(state, &mut result.events);
+        }
+        if matches!(state.waiting_for, WaitingFor::Priority { .. }) {
+            settle_owed_boundary_after_departure(state, &mut result.events, scan_from, None);
+        }
+        state.settle_witness = SettleWitness::default();
+    }
+    result.waiting_for = state.waiting_for.clone();
+}
+
 /// CR 704.3: the terminal half of [`reconcile_terminal_result`] — the player-loss SBA safety net
 /// and the game-over check, without the loop-shortcut evaluation.
 fn reconcile_terminal_sba(state: &mut GameState, result: &mut ActionResult) {
+    finish_departed_players_questions(state, result);
     // Safety net (fixes #962): outside the processes named by
     // `player_loss_waits_for_priority`, a player whose loss is due is removed
     // now, so the game never waits on them for a turn-based or otherwise

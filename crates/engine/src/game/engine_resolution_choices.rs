@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 use rand::seq::SliceRandom;
 
 use crate::types::ability::{
-    AbilityCost, ChoiceType, ChosenAttribute, CoinFlipResult, CostPaidObjectSnapshot, DigRestOrder,
-    DigRestSplitScope, Effect, EffectKind, ForwardedResultContext, GuessOutcome, LibraryPosition,
-    ObjectSelectionCardinality, ParentTargetMissingReason, PendingDamageRiderChoices, QuantityExpr,
-    QuantityRef, ReciprocalZoneChoiceRole, ResolvedAbility, TapCreaturesSelectionMode, TargetRef,
+    AbilityCondition, AbilityCost, ChoiceType, ChosenAttribute, CoinFlipResult,
+    CostPaidObjectSnapshot, DigRestOrder, DigRestSplitScope, Effect, EffectKind,
+    ForwardedResultContext, GuessOutcome, LibraryPosition, ObjectSelectionCardinality,
+    ParentTargetMissingReason, PendingDamageRiderChoices, QuantityExpr, QuantityRef,
+    ReciprocalZoneChoiceRole, ResolvedAbility, TapCreaturesSelectionMode, TargetRef,
 };
 use crate::types::actions::{GameAction, LearnOption, OutsideGameSelection};
 use crate::types::events::GameEvent;
@@ -22,6 +23,7 @@ use crate::types::game_state::{
     ZoneOpponentChooserPurpose,
 };
 use crate::types::identifiers::{ObjectId, TrackedSetId};
+use crate::types::resolution::FrameGate;
 use crate::types::resolved_commands::{
     ResolvedInformationAudience, ResolvedInformationEdit, ResolvedInformationLifetime,
     ResolvedLibraryArrangementReplayInvariantError,
@@ -1164,7 +1166,9 @@ pub(crate) fn settle_simultaneous_unless_after_departure(
 ///   the choice named nothing, exactly as when it is first reached.
 /// - The chooser left and still controls the resolving object as last known:
 ///   the parked instruction runs again for them; they control nothing now, so
-///   it records that the choice named nothing.
+///   it records that the choice named nothing. With several candidates of other
+///   players left it asks them again, and the action boundary ends that
+///   question (`end_departed_question`).
 /// - The chooser left and the resolving spell reverted to another controller
 ///   (CR 109.5: "you" is that player now): the parked instruction runs again
 ///   for that controller, prompting them among the objects they control.
@@ -2754,6 +2758,310 @@ fn adopt_departure_choice_outcome(
         }
     }
     super::triggers::park_observer_triggers_if_paused(state, events, event_start);
+}
+
+/// CR 800.4a + CR 608.2m: how the open question of an unfinished resolution ends when the
+/// player it asks has left the game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepartedQuestion {
+    /// CR 800.4f + CR 118.12: a "may", an optional payment or a repeated one is declined.
+    Decline,
+    /// CR 800.4f: one seat of an "any opponent may" declines; the others are still asked.
+    DeclineSeat,
+    /// CR 609.3: nothing more is paid than was paid already.
+    PaidSoFar,
+    /// CR 609.3: the instruction is carried out with no card picked, so later instructions
+    /// read an empty result.
+    NothingPicked,
+    /// CR 706.6: the roll to ignore among tied ones.
+    KeepDie,
+    /// CR 702.99a: the encode offer.
+    Encode,
+    /// A named choice or a guess: the rest of the resolution reads the answer and is
+    /// abandoned with it, as when the player leaves while it is open.
+    Abandon,
+    /// The choice is not made, and the next instruction is followed.
+    Unmade,
+}
+
+/// CR 117.2e + CR 800.4a: the open question, if it belongs to an unfinished resolution that
+/// nobody else answers for: its player has left the game, and so has the controller of the
+/// resolving instructions (a departed chooser of a surviving controller has its own handling),
+/// unless the question's own frame owns the prompt and could not outlive it. `None` for a prompt
+/// that another process owns, such as a cast, a cost, a replacement or a combat damage batch.
+fn departed_question(state: &GameState) -> Option<DepartedQuestion> {
+    let chooser = state.waiting_for.acting_player()?;
+    let entry = state.resolving_stack_entry.as_ref()?;
+    if super::players::is_alive(state, chooser)
+        || state.game_end.is_some()
+        || super::engine::loss_waits_outside_resolution_choice(state)
+    {
+        return None;
+    }
+    let controller = state
+        .active_ability_continuation()
+        .map(|parked| parked.chain.controller)
+        .or_else(|| {
+            state
+                .active_optional_effect_frame()
+                .map(|frame| frame.ability.controller)
+        })
+        .unwrap_or_else(|| super::stack::resolving_object_controller(state, entry));
+    if super::players::is_alive(state, controller) && !a_question_owns_the_top_frame(state) {
+        return None;
+    }
+    match &state.waiting_for {
+        WaitingFor::OptionalEffectChoice { .. }
+        | WaitingFor::ResolutionOptionalPaymentChoice { .. }
+        | WaitingFor::PayCost {
+            kind: PayCostKind::Sacrifice,
+            resume: CostResume::Resolution,
+            ..
+        } => Some(DepartedQuestion::Decline),
+        WaitingFor::OpponentMayChoice { .. } => Some(DepartedQuestion::DeclineSeat),
+        // CR 614.12a: a payment of an entering permanent belongs to its entry.
+        WaitingFor::PayAmountChoice { .. }
+            if super::replacement::pending_entry_payment_is_live(state) =>
+        {
+            None
+        }
+        WaitingFor::PayAmountChoice { .. } => Some(DepartedQuestion::PaidSoFar),
+        WaitingFor::EffectZoneChoice { .. }
+        | WaitingFor::DiscardChoice { .. }
+        | WaitingFor::RevealChoice { .. }
+        | WaitingFor::ChooseFromZoneChoice {
+            reciprocal_role: None,
+            ..
+        } => Some(DepartedQuestion::NothingPicked),
+        WaitingFor::DieKeepChoice { .. } => Some(DepartedQuestion::KeepDie),
+        WaitingFor::CipherEncodeChoice { .. } => Some(DepartedQuestion::Encode),
+        WaitingFor::NamedChoice {
+            source: Some(source),
+            ..
+        } if source.binding == crate::types::game_state::NamedChoiceSourceBinding::PendingEntry => {
+            None
+        }
+        WaitingFor::NamedChoice { .. } | WaitingFor::OpponentGuess { .. } => {
+            Some(DepartedQuestion::Abandon)
+        }
+        // These have their own departure handling, or are no instruction of the resolution.
+        WaitingFor::MutateMergeChoice { .. }
+        | WaitingFor::CoinFlipKeepChoice { .. }
+        | WaitingFor::CommanderZoneChoice { .. }
+        | WaitingFor::ChooseLegend { .. }
+        | WaitingFor::BattleProtectorChoice { .. }
+        | WaitingFor::DiscardToHandSize { .. }
+        | WaitingFor::HeroEventChoice { .. }
+        | WaitingFor::ReplacementDecisionOrder { .. }
+        | WaitingFor::PayCost { .. } => None,
+        WaitingFor::ProliferateChoice { .. } => Some(DepartedQuestion::Unmade),
+        waiting => (handles(waiting) || effects::waits_for_instruction_choice(waiting))
+            .then_some(DepartedQuestion::Unmade),
+    }
+}
+
+fn a_question_owns_the_top_frame(state: &GameState) -> bool {
+    state
+        .resolution_stack
+        .last()
+        .is_some_and(|frame| matches!(frame.gate(), FrameGate::DirectChoice(_)))
+}
+
+/// Whether the action boundary ends the open question with [`end_departed_question`].
+pub(super) fn departed_question_is_open(state: &GameState) -> bool {
+    departed_question(state).is_some()
+}
+
+/// CR 608.2c + CR 608.2m + CR 800.4a: end the question [`departed_question_is_open`] found,
+/// as far as the instruction that asked it can be carried out without the player (CR 609.3).
+/// Afterwards the wait is `Priority`, with the next instructions still parked or followed
+/// already, or the next question.
+pub(super) fn end_departed_question(state: &mut GameState, events: &mut Vec<GameEvent>) {
+    let Some(question) = departed_question(state) else {
+        return;
+    };
+    let event_start = events.len();
+    // CR 109.5: a stolen spell is its caster's again, and so are its remaining instructions.
+    if effects::rebind_departed_controllers_instructions(state).is_none() {
+        effects::rebind_departed_controllers_offer(state);
+    }
+    let outcome = if effects::retire_unmade_recipient_choice(state) {
+        Ok(leave_choice_unmade(state))
+    } else {
+        record_unmade_choice(state);
+        end_question(state, question, events)
+    };
+    match outcome {
+        Ok(outcome) => adopt_departure_choice_outcome(state, events, outcome, event_start),
+        Err(error) => {
+            tracing::warn!(%error, "a departed player's choice was left unmade");
+            let outcome = leave_choice_unmade(state);
+            adopt_departure_choice_outcome(state, events, outcome, event_start);
+        }
+    }
+    // CR 800.4a: priority never names a player who has left the game.
+    if let WaitingFor::Priority { player } = state.waiting_for {
+        if !super::players::is_alive(state, player) {
+            set_priority(state, super::engine::living_priority_seat(state));
+        }
+    }
+}
+
+fn end_question(
+    state: &mut GameState,
+    question: DepartedQuestion,
+    events: &mut Vec<GameEvent>,
+) -> Result<ResolutionChoiceOutcome, EngineError> {
+    let waiting_for = state.waiting_for.clone();
+    match (question, &waiting_for) {
+        (DepartedQuestion::Decline, _) => {
+            super::engine_payment_choices::handle_optional_effect_choice(state, false, events)
+                .map(ResolutionChoiceOutcome::WaitingFor)
+        }
+        (DepartedQuestion::DeclineSeat, _) => {
+            super::engine_payment_choices::handle_opponent_may_choice(
+                state,
+                waiting_for,
+                false,
+                events,
+            )
+            .map(ResolutionChoiceOutcome::ActionResult)
+        }
+        (DepartedQuestion::PaidSoFar, WaitingFor::PayAmountChoice { accumulated, .. }) => {
+            let seat = super::engine::living_priority_seat(state);
+            Ok(ResolutionChoiceOutcome::WaitingFor(
+                finish_pay_amount_choice(state, seat, *accumulated, events),
+            ))
+        }
+        (DepartedQuestion::NothingPicked, _) => {
+            let emptied = without_picks(waiting_for);
+            state.set_waiting_for(emptied.clone());
+            handle_resolution_choice(
+                state,
+                emptied,
+                GameAction::SelectCards { cards: Vec::new() },
+                events,
+            )
+        }
+        (
+            DepartedQuestion::KeepDie,
+            WaitingFor::DieKeepChoice {
+                ignorable_indices,
+                ignore_count,
+                ..
+            },
+        ) => {
+            // CR 706.6: the rolls are tied, so whichever is ignored, the same results stay.
+            let ignore_indices = ignorable_indices
+                .iter()
+                .copied()
+                .take(*ignore_count)
+                .collect();
+            handle_resolution_choice(
+                state,
+                waiting_for.clone(),
+                GameAction::SelectDieRolls { ignore_indices },
+                events,
+            )
+        }
+        (DepartedQuestion::Encode, WaitingFor::CipherEncodeChoice { card_id, .. })
+            if state
+                .objects
+                .get(card_id)
+                .is_some_and(|card| card.zone == Zone::Stack) =>
+        {
+            handle_resolution_choice(
+                state,
+                waiting_for.clone(),
+                GameAction::CipherEncode { creature: None },
+                events,
+            )
+        }
+        (DepartedQuestion::Abandon, _) => {
+            super::elimination::abandon_departed_players_answer(state, events);
+            if state.waiting_for == waiting_for {
+                return Ok(leave_choice_unmade(state));
+            }
+            Ok(ResolutionChoiceOutcome::WaitingFor(
+                state.waiting_for.clone(),
+            ))
+        }
+        (
+            DepartedQuestion::Unmade
+            | DepartedQuestion::PaidSoFar
+            | DepartedQuestion::KeepDie
+            | DepartedQuestion::Encode,
+            _,
+        ) => Ok(leave_choice_unmade(state)),
+    }
+}
+
+/// A frame that only carries the question ends with it; the instructions beneath stay parked.
+fn leave_choice_unmade(state: &mut GameState) -> ResolutionChoiceOutcome {
+    if a_question_owns_the_top_frame(state) {
+        let beneath = state.resolution_stack.len() - 1;
+        state.resolution_stack.abandon_frames_above(beneath);
+    }
+    ResolutionChoiceOutcome::WaitingFor(WaitingFor::Priority {
+        player: super::engine::living_priority_seat(state),
+    })
+}
+
+/// CR 608.2c + CR 118.12: a payment or an action nobody chose was not done, for an "if you do"
+/// of the next instruction. A later one can belong to another optional step.
+fn record_unmade_choice(state: &mut GameState) {
+    let not_done = match state.waiting_for {
+        WaitingFor::EffectZoneChoice { .. }
+        | WaitingFor::DiscardChoice { .. }
+        | WaitingFor::DigChoice { .. }
+        | WaitingFor::RevealChoice { .. }
+        | WaitingFor::ChooseFromZoneChoice { .. } => true,
+        WaitingFor::PayAmountChoice { accumulated, .. } => accumulated == 0,
+        _ => false,
+    };
+    if !not_done {
+        return;
+    }
+    if let Some(frame) = state.active_ability_continuation_frame_mut() {
+        let next = &mut frame.pending.chain;
+        if next
+            .condition
+            .as_ref()
+            .is_some_and(AbilityCondition::reads_optional_effect_performed)
+        {
+            next.context.optional_effect_performed = false;
+        }
+    }
+}
+
+/// CR 609.3: the same question asking for no card.
+fn without_picks(mut waiting_for: WaitingFor) -> WaitingFor {
+    match &mut waiting_for {
+        WaitingFor::EffectZoneChoice {
+            count,
+            min_count,
+            up_to,
+            ..
+        } => {
+            (*count, *min_count, *up_to) = (0, 0, true);
+        }
+        WaitingFor::DiscardChoice {
+            count, min_count, ..
+        } => {
+            (*count, *min_count) = (0, 0);
+        }
+        WaitingFor::RevealChoice { cardinality, .. } => {
+            *cardinality = ObjectSelectionCardinality::Exactly { count: 0 };
+        }
+        WaitingFor::ChooseFromZoneChoice {
+            count, constraint, ..
+        } => {
+            *count = 0;
+            *constraint = None;
+        }
+        _ => {}
+    }
+    waiting_for
 }
 
 /// CR 701.23a + CR 614.1: offer every found card as its own replaceable event.
@@ -22070,5 +22378,45 @@ mod random_result_resolution_context_tests {
             &[cards.a, cards.hand, cards.b, cards.c],
             true,
         );
+    }
+
+    /// CR 117.2e + CR 800.4a: P0's scry is ended for them once they have left, but not while a
+    /// cast is under way on top of it, which has its own departure handling.
+    #[test]
+    fn a_departed_players_question_is_ended_only_for_the_resolution_itself() {
+        let mut scenario = GameScenario::new_n_player(3, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.with_library_top(P0, &["La", "Lb"]);
+        let spell = scenario
+            .add_spell_to_hand_from_oracle(P0, "Foresight", true, "Scry 2, then draw a card.")
+            .with_mana_cost(ManaCost::zero())
+            .id();
+        let mut runner = scenario.build();
+        drop(runner.cast(spell).commit());
+        for _ in 0..3 {
+            runner.act(GameAction::PassPriority).expect("a legal pass");
+        }
+        let state = runner.state_mut();
+        assert!(matches!(state.waiting_for, WaitingFor::ScryChoice { .. }));
+        assert_eq!(departed_question(state), None, "P0 is still in the game");
+
+        state.players[0].is_eliminated = true;
+        assert_eq!(departed_question(state), Some(DepartedQuestion::Unmade));
+
+        let ability = ResolvedAbility::new(
+            Effect::TargetOnly {
+                target: TargetFilter::None,
+            },
+            Vec::new(),
+            spell,
+            P0,
+        );
+        state.pending_cast = Some(Box::new(crate::types::game_state::PendingCast::new(
+            spell,
+            CardId(99),
+            ability,
+            ManaCost::zero(),
+        )));
+        assert_eq!(departed_question(state), None, "a cast is under way");
     }
 }

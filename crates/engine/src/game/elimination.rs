@@ -366,9 +366,9 @@ fn stage_resolution_optional_sacrifice_decline_for_departing_payer(
 /// continuation resolves exactly as it does for a live decline and the parked
 /// optional-effect frame is consumed.
 ///
-/// CR 800.4a: if the instruction's controller has left, this helper defers to
-/// departure handling; settling it here would resolve the instruction for a
-/// player no longer in the game. The paused-spell retirement owns that case.
+/// CR 800.4a: if the instruction's controller has left too, the prompt stays open and the
+/// action boundary declines it once the departure is complete
+/// (`engine_resolution_choices::end_departed_question`).
 fn settle_departed_optional_effect_choice_after_departure(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
@@ -2089,8 +2089,19 @@ pub(crate) fn eliminate_players(
         if let Some(waiting_pid) = state.waiting_for.acting_player() {
             let preserve_copy = copy_recovery_unproved
                 && matches!(state.waiting_for, WaitingFor::CopyRetarget { .. });
-            if !preserve_copy && !players::is_alive(state, waiting_pid) {
-                let next = players::next_player(state, waiting_pid);
+            // CR 117.2e + CR 608.2m: the rest of the player's own resolution is still to be
+            // followed, so nobody gets priority: the action boundary ends the question and
+            // finishes the resolution (`engine_resolution_choices::end_departed_question`).
+            let ends_at_the_boundary = !state.resolution_stack.is_empty()
+                && super::engine_resolution_choices::departed_question_is_open(state);
+            if !preserve_copy && !ends_at_the_boundary && !players::is_alive(state, waiting_pid) {
+                // CR 117.3b + CR 800.4j: the question was the last instruction of a
+                // resolution, after which the active player gets priority.
+                let next = if state.resolving_stack_entry.is_some() && !state.withholds_priority() {
+                    super::engine::living_priority_seat(state)
+                } else {
+                    players::next_player(state, waiting_pid)
+                };
                 let owed = match state.waiting_for {
                     // CR 805.10b: staged shares are reconciled on every
                     // departure above (not only a dead holder), which also
@@ -4892,6 +4903,26 @@ pub(crate) fn reconcile_table_quality_choice(state: &mut GameState) {
         substituted_quality: Some(original),
     };
     super::public_state::sync_waiting_for(state, &prompt);
+}
+
+/// CR 800.4a: a named choice or a guess that a resolution asks of a player who had already
+/// left is abandoned as one that was open when they left
+/// ([`abandon_source_bound_resolution_prompt`]). The prompt stays where that function leaves it
+/// alone, or while another frame is parked over the resolution's instructions.
+pub(super) fn abandon_departed_players_answer(state: &mut GameState, events: &mut Vec<GameEvent>) {
+    let Some(player) = state.waiting_for.acting_player().filter(|_| {
+        state.resolution_stack.is_empty() || state.active_ability_continuation().is_some()
+    }) else {
+        return;
+    };
+    let object_departure = ObjectDeparture::for_game(state);
+    abandon_source_bound_resolution_prompt(
+        state,
+        player,
+        &HashSet::from([player]),
+        object_departure,
+        events,
+    );
 }
 
 /// CR 800.4a: A response prompt owned by a player who left cannot retain a

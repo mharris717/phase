@@ -43,10 +43,10 @@ use crate::types::replay::{
     RecordedAction, RecordedActionKind, ReplayHeader, ReplayLog, AUTO_PASS_EXPIRY_FORMAT_VERSION,
     CARD_IDENTITY_FORMAT_VERSION, CHOSEN_NUMBER_COUNT_FORMAT_VERSION,
     COMBAT_DAMAGE_WINDOW_FORMAT_VERSION, COPIED_CARD_DATA_FORMAT_VERSION,
-    EQUIP_NUMBERING_FORMAT_VERSION, EXACT_TEAM_DEAL_VERSION, EXILE_CARD_COPY_FORMAT_VERSION,
-    EXPLORE_COMPLETION_FORMAT_VERSION, FACE_ONLY_COIN_FORMAT_VERSION, LIFE_AUCTION_FORMAT_VERSION,
-    OWNED_PRIORITY_PASS_FORMAT_VERSION, REPLAY_FORMAT_VERSION,
-    RESOLUTION_LOSS_TIMING_FORMAT_VERSION, SIMULTANEOUS_FLIP_FORMAT_VERSION,
+    DEPARTED_CHOICE_FORMAT_VERSION, EQUIP_NUMBERING_FORMAT_VERSION, EXACT_TEAM_DEAL_VERSION,
+    EXILE_CARD_COPY_FORMAT_VERSION, EXPLORE_COMPLETION_FORMAT_VERSION,
+    FACE_ONLY_COIN_FORMAT_VERSION, LIFE_AUCTION_FORMAT_VERSION, OWNED_PRIORITY_PASS_FORMAT_VERSION,
+    REPLAY_FORMAT_VERSION, RESOLUTION_LOSS_TIMING_FORMAT_VERSION, SIMULTANEOUS_FLIP_FORMAT_VERSION,
     SOLVED_TRIGGER_FORMAT_VERSION, STACK_EXIT_EXILE_FORMAT_VERSION,
     STICKER_SELECTION_FORMAT_VERSION, STORED_FACE_CLEANUP_FORMAT_VERSION,
     SUPPLEMENTARY_DECK_RESTART_FORMAT_VERSION, TARGET_LIFE_CHECK_FORMAT_VERSION,
@@ -456,6 +456,14 @@ impl ReplayPlayer {
             let answers_counted_number = answers_a_counted_number(&state, &recorded.action);
             let choice_in_surviving_work_before =
                 concedes_inside_surviving_work(&state, &recorded.action);
+            let conceding_chooser = resolution_chooser_who_concedes(&state, &recorded.action);
+            let acted_before_the_rest = if state.resolution_stack.is_empty() {
+                None
+            } else {
+                let next = self.log.actions.get(start_idx as usize + offset + 1);
+                next.map(|next| &next.action)
+                    .filter(|action| !matches!(action, GameAction::PassPriority))
+            };
             let mut targetless_reruns = TargetlessRerun::capture(self.log.format_version, &state);
             let divides_during_resolution = state
                 .resolving_stack_entry
@@ -567,6 +575,14 @@ impl ReplayPlayer {
             reject_pre_resolution_loss_timing_choice(
                 self.log.format_version,
                 &state,
+                recorded.seq,
+            )?;
+            reject_pre_departed_choice_concession(
+                self.log.format_version,
+                conceding_chooser,
+                acted_before_the_rest,
+                &state,
+                &applied.events,
                 recorded.seq,
             )?;
             reject_pre_life_auction_recording(self.log.format_version, &state, recorded.seq)?;
@@ -1246,6 +1262,67 @@ fn reject_pre_resolution_loss_timing_choice(
         });
     }
     Ok(())
+}
+
+/// CR 608.2d: the player an unfinished resolution asks, if `action` is their concession.
+fn resolution_chooser_who_concedes(state: &GameState, action: &GameAction) -> Option<PlayerId> {
+    let GameAction::Concede { player_id } = action else {
+        return None;
+    };
+    let chooser = state.waiting_for.acting_player()?;
+    (state.resolving_stack_entry.is_some()
+        && !matches!(state.waiting_for, WaitingFor::Priority { .. })
+        && living_loss_departure_seats(state, *player_id).any(|seat| seat == chooser))
+    .then_some(chooser)
+}
+
+/// CR 608.2c + CR 800.4a: a recording made before `DEPARTED_CHOICE_FORMAT_VERSION` gave the next
+/// player priority when a player left at a choice of an unfinished resolution. The current
+/// engine finishes the resolution first. Such a concession is refused if the rest of the
+/// resolution did anything, if the recorded player acted before the pass that went on with it
+/// (`acted_before_the_rest`), or if another player gets the priority after it (CR 117.3b).
+fn reject_pre_departed_choice_concession(
+    format_version: Option<u32>,
+    conceded: Option<PlayerId>,
+    acted_before_the_rest: Option<&GameAction>,
+    state: &GameState,
+    events: &[GameEvent],
+    index: u32,
+) -> Result<(), ReplayError> {
+    let Some(chooser) = conceded.filter(|_| {
+        format_version.is_some_and(|version| version < DEPARTED_CHOICE_FORMAT_VERSION)
+            && state.game_end.is_none()
+    }) else {
+        return Ok(());
+    };
+    // The departure's own events end with this one.
+    let departed = events
+        .iter()
+        .rposition(|event| matches!(event, GameEvent::PlayerEliminated { .. }));
+    let same_as_recorded = acted_before_the_rest.is_none()
+        && state.waiting_for
+            == WaitingFor::Priority {
+                player: super::players::next_player(state, chooser),
+            }
+        && events[departed.map_or(0, |at| at + 1)..]
+            .iter()
+            .all(|event| {
+                matches!(
+                    event,
+                    GameEvent::EffectResolved { .. } | GameEvent::StackResolved { .. }
+                )
+            });
+    if same_as_recorded {
+        return Ok(());
+    }
+    Err(ReplayError::Desync {
+        index,
+        message: format!(
+            "recording predates replay format version {DEPARTED_CHOICE_FORMAT_VERSION}: a player \
+             left the game at a choice of a resolving spell or ability, and another player got \
+             priority before it was finished (CR 608.2c, CR 117.2e)"
+        ),
+    })
 }
 
 /// CR 608.2d: earlier recordings never asked for a bid or a substitute opener.
@@ -2379,7 +2456,8 @@ mod tests {
     };
     use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
     use crate::types::mana::{
-        ManaSourceOutput, ManaSourcePenalty, ManaSourceSelection, ManaType, TapsForManaSelection,
+        ManaCost, ManaSourceOutput, ManaSourcePenalty, ManaSourceSelection, ManaType,
+        TapsForManaSelection,
     };
     use crate::types::match_config::{DeckCardCount, MatchConfig, MatchType};
     use crate::types::phase::Phase;
@@ -5194,6 +5272,67 @@ mod tests {
         player_from(&choosing, log)
             .seek(1)
             .expect("a bystander's concession replays");
+    }
+
+    /// CR 608.2c + CR 117.2e: P0 concedes at their own Preordain's scry. An older engine gave P1
+    /// priority with the draw still owed, so its recording is refused there. On P2's turn, a
+    /// spell with nothing after the scry (synthetic) is refused too, because P2 gets priority
+    /// now (CR 117.3b). On P0's own turn it replays, as does a bystander's concession.
+    #[test]
+    fn older_replay_refuses_a_concession_at_the_players_own_resolution_choice() {
+        let (p0, p1, p2) = (PlayerId(0), PlayerId(1), PlayerId(2));
+        let before = DEPARTED_CHOICE_FORMAT_VERSION - 1;
+        for (text, active, refused) in [
+            ("Scry 2, then draw a card.", p0, true),
+            ("Scry 2.", p2, true),
+            ("Scry 2.", p0, false),
+        ] {
+            let mut scenario = GameScenario::new_n_player(3, 42);
+            scenario.at_phase(Phase::PreCombatMain);
+            for player in [p0, p1, p2] {
+                scenario.with_library_top(player, &["La", "Lb", "Lc"]);
+            }
+            let spell = scenario
+                .add_spell_to_hand_from_oracle(p0, "Foresight", true, text)
+                .with_mana_cost(ManaCost::zero())
+                .id();
+            let mut runner = scenario.build();
+            let state = runner.state_mut();
+            state.active_player = active;
+            state.priority_player = p0;
+            state.waiting_for = WaitingFor::Priority { player: p0 };
+            drop(runner.cast(spell).commit());
+            for _ in 0..3 {
+                runner.act(GameAction::PassPriority).expect("a legal pass");
+            }
+            let initial = runner.state().clone();
+            assert!(
+                matches!(initial.waiting_for, WaitingFor::ScryChoice { player, .. } if player == p0),
+                "reach guard: {:?}",
+                initial.waiting_for
+            );
+            let replay = |player_id, version| {
+                let mut log = ReplayLog::new(ReplayHeader {
+                    player_count: 3,
+                    ..two_player_header(initial.rng_seed)
+                });
+                log.format_version = Some(version);
+                log.push_action(player_id, GameAction::Concede { player_id });
+                player_from(&initial, log).seek(1).cloned()
+            };
+            let after = replay(p0, REPLAY_FORMAT_VERSION).expect("a current recording replays");
+            assert!(after.game_end.is_none() && after.resolution_stack.is_empty());
+
+            match replay(p0, before) {
+                Err(ReplayError::Desync { index: 0, message }) if refused => assert!(
+                    message.contains(&format!("version {DEPARTED_CHOICE_FORMAT_VERSION}")),
+                    "{text}: {message}"
+                ),
+                replayed => assert!(!refused && replayed.is_ok(), "{text}: {replayed:?}"),
+            }
+            let bystander = if active == p2 { p1 } else { p2 };
+            replay(bystander, before).expect("a bystander's concession replays");
+        }
     }
 
     /// P0's Traumatic Critique deals lethal damage to P1, Notion Thief gives P0's draws to P1,

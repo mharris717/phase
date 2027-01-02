@@ -141,7 +141,16 @@ use crate::game::deck_loading::{AcceptedLimitedRegistration, DeckList};
 /// and Mages' Contest also require targets (CR 601.2c). Earlier recordings
 /// skipped bidding and cast these spells without targets. `ReplayPlayer`
 /// rejects them at the first changed cast, offer, priority stop, or bid.
-pub const REPLAY_FORMAT_VERSION: u32 = LIFE_AUCTION_FORMAT_VERSION;
+/// Version 25 finishes a player's own spell or ability when they leave the game at one of
+/// its choices: the choice ends unmade and the remaining instructions are followed before
+/// anyone gets priority (CR 608.2c, CR 117.2e, CR 800.4a), which the active player then gets
+/// (CR 117.3b). Earlier formats gave another player priority first, and could ask the player who
+/// left again. `ReplayPlayer` rejects such a recording at the concession, unless it ended the
+/// game or nothing could differ.
+pub const REPLAY_FORMAT_VERSION: u32 = DEPARTED_CHOICE_FORMAT_VERSION;
+
+/// First format version that finishes a resolution whose chooser left before priority is given.
+pub const DEPARTED_CHOICE_FORMAT_VERSION: u32 = 25;
 
 /// First format version with life auctions and their targets.
 pub const LIFE_AUCTION_FORMAT_VERSION: u32 = 24;

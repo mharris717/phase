@@ -40,8 +40,9 @@ use engine::types::identifiers::ObjectId;
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::replay::{
-    ReplayLog, REPLAY_FORMAT_VERSION, RESOLUTION_LOSS_TIMING_FORMAT_VERSION,
-    STORED_FACE_CLEANUP_FORMAT_VERSION, TARGET_LIFE_CHECK_FORMAT_VERSION,
+    ReplayLog, DEPARTED_CHOICE_FORMAT_VERSION, REPLAY_FORMAT_VERSION,
+    RESOLUTION_LOSS_TIMING_FORMAT_VERSION, STORED_FACE_CLEANUP_FORMAT_VERSION,
+    TARGET_LIFE_CHECK_FORMAT_VERSION,
 };
 use engine::types::zones::Zone;
 
@@ -1005,10 +1006,10 @@ fn leaving_at_the_choice_of_the_card_to_copy_replays() {
 /// land deals 1 damage to you.") before passing. That made the waiting instruction of v0.149.0
 /// find the cards that were exiled before, and it offered P0, who had left, copies of them: the
 /// Shock of the earlier trigger, or two Mountains exiled with Reckless Impulse, which can't be cast.
-/// Each recording ends at that offer and is refused at the pass. Now nobody is asked, and the
-/// game goes on.
+/// Each recording ends at that offer. Now "Copy that card" is followed before P1 can act, so the
+/// recordings are refused at the concession. Nobody is asked, and the game goes on.
 #[test]
-fn an_offer_to_a_player_who_left_is_refused_at_the_step_that_made_it() {
+fn an_offer_to_a_player_who_left_is_refused_at_their_concession() {
     for (recording, offered) in [
         (WILDFIRE_DEVILS_PAIN_LAND, vec!["Shock"]),
         (WILDFIRE_DEVILS_LANDS, vec!["Mountain", "Mountain"]),
@@ -1027,17 +1028,25 @@ fn an_offer_to_a_player_who_left_is_refused_at_the_step_that_made_it() {
             let mut older = log.clone();
             older.format_version = Some(version);
             let mut player = play(older);
-            let left = player.seek(last - 1).expect("the concession replays");
-            let life = left.players[1].life;
-            let exiled = left.exile.iter().map(|id| &left.objects[id]);
+            let choice = player.seek(last - 2).expect("the prefix replays");
+            let exiled = choice.exile.iter().map(|id| &choice.objects[id]);
             let mut names: Vec<_> = exiled
                 .filter(|card| card.owner == P1)
                 .map(|card| card.name.as_str())
                 .collect();
             assert_eq!(names.split_off(names.len() - offered.len()), offered);
-            let tapped = player.seek(last).expect("the prefix replays");
-            assert_eq!(tapped.players[1].life, life - 1, "Shivan Reef's damage");
-            assert_refused_for(&mut player, last, "who had left the game was offered");
+            let error = player
+                .seek(last - 1)
+                .expect_err("the recording is refused at the concession");
+            assert!(
+                matches!(
+                    &error,
+                    ReplayError::Desync { index, message }
+                        if *index == last - 2
+                            && message.contains(&format!("version {DEPARTED_CHOICE_FORMAT_VERSION}"))
+                ),
+                "{error:?}"
+            );
         }
 
         let mut current = log;
