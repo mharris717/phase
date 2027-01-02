@@ -7987,7 +7987,8 @@ fn grown_objects_are_inert_unless_unused(
 /// `impl PartialEq for GameState`: strip the grown ids from both object maps and clear the
 /// battlefield ordering + stack, with its per-entry tables and the `lki_by_incarnation` and
 /// departed stack records (spells, activated abilities, and triggered abilities) only they carry
-/// (the grown ids live there, and those axes are covered by `board_covers` / the stack gate), so
+/// (the grown ids live there, and those axes are covered by `board_covers` / the stack gate), and
+/// drop each delayed trigger that acts only on grown ids with its source's record, so
 /// what is left for `PartialEq` to answer is
 /// `objects.len()` plus the non-object axes it compares.
 ///
@@ -8065,6 +8066,14 @@ fn eq_except_growable(
     // LKI then.
     crate::game::stack::clear_stack_with_entry_tables(&mut a.0);
     crate::game::stack::clear_stack_with_entry_tables(&mut b.0);
+    // A delayed trigger that acts only on grown objects leaves with the record of its source,
+    // which only it reads (CR 603.7e + CR 113.7a).
+    for frame in [&mut a, &mut b] {
+        let sets = frame.0.tracked_object_sets.clone();
+        frame.0.delayed_triggers.retain(|t| {
+            !delayed_trigger_acts_only_on(t, &|id| grown.contains(&id), &sets, pa.phase)
+        });
+    }
     a.0.retain_carrier_referenced_lki();
     b.0.retain_carrier_referenced_lki();
     a.0.retain_trigger_referenced_departed_stack_records();
@@ -8096,12 +8105,6 @@ fn eq_except_growable(
         crate::game::zones::remove_from_zone(&mut b.0, id, zone, owner); // allow-raw-zone: strips an accounted id from a discarded comparison CLONE, not a gameplay zone event
     }
     // (`resolution_source_relatch` VARIES per iteration, so it MUST stay excluded.)
-    for frame in [&mut a, &mut b] {
-        let sets = frame.0.tracked_object_sets.clone();
-        frame.0.delayed_triggers.retain(|t| {
-            !delayed_trigger_acts_only_on(t, &|id| grown.contains(&id), &sets, pa.phase)
-        });
-    }
     let window_floor = pa.next_tracked_set_id;
     b.0.tracked_object_sets.retain(|id, _| id.0 < window_floor);
     b.0.tracked_set_member_causes

@@ -7964,7 +7964,17 @@ pub fn resolve_post_replacement(
 
 /// CR 400.7: the zone this exact object left this turn, if it has left one.
 fn departed_zone(state: &GameState, object: ObjectIncarnationRef) -> Option<Zone> {
-    state.incarnation_departure_record(object)?.from_zone
+    state
+        .zone_changes_this_turn
+        .iter()
+        .rev()
+        .find_map(|change| {
+            change
+                .trigger_source_context
+                .as_ref()
+                .filter(|context| context.identity.reference == object)
+                .and(change.from_zone)
+        })
 }
 
 /// CR 608.2h + CR 702.16 + CR 113.7a: Single authority for resolving the
