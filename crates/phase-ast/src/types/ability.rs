@@ -11212,6 +11212,7 @@ pub fn quantity_ref_grammar_any(
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -12102,6 +12103,7 @@ fn rewrite_quantity_ref_filter_props<C>(
         | QuantityRef::EnergyPaidOrLostThisTurn
         | QuantityRef::BendTypesThisTurn
         | QuantityRef::LifeGained { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -14802,6 +14804,7 @@ fn quantity_ref_has_unsupported_selected_ref(qty: &QuantityRef) -> bool {
         | QuantityRef::LifeGained {
             basis: LifeGainBasis::ThisTurn(player),
         }
+        | QuantityRef::VotesReceived { player }
         | QuantityRef::CardsDrawnThisTurn { player }
         | QuantityRef::CardsDrawnLastTurn { player }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -16835,6 +16838,8 @@ pub enum QuantityRef {
     /// the tally). Used by vote-tally effects ("for each X vote, do Y") whose
     /// per-choice count is bound to this ref during vote-block parsing.
     VoteCount { choice_index: u32 },
+    /// CR 701.38b: ballots naming this player in the last player vote this resolution.
+    VotesReceived { player: PlayerScope },
     /// CR 706.4 + CR 706.6 + CR 608.2c: A count over the individual results of
     /// the most recent completed die roll instruction in this resolution that
     /// match `filter` (`None`: every result), tallied per `tally` ("for each
@@ -16915,6 +16920,7 @@ impl QuantityRef {
             | QuantityRef::LifeGained {
                 basis: LifeGainBasis::ThisTurn(player),
             }
+            | QuantityRef::VotesReceived { player }
             | QuantityRef::CardsDrawnThisTurn { player }
             | QuantityRef::CardsDrawnLastTurn { player }
             | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -17157,6 +17163,7 @@ impl QuantityRef {
             | QuantityRef::EnergyPaidOrLostThisTurn
             | QuantityRef::BendTypesThisTurn
             | QuantityRef::LifeGained { .. }
+            | QuantityRef::VotesReceived { .. }
             | QuantityRef::CardsDrawnThisTurn { .. }
             | QuantityRef::LandsPlayedThisTurn { .. }
             | QuantityRef::TurnsTaken
@@ -17208,6 +17215,7 @@ impl QuantityRef {
             | QuantityRef::LifeGained {
                 basis: LifeGainBasis::ThisTurn(player),
             }
+            | QuantityRef::VotesReceived { player }
             | QuantityRef::CardsDrawnThisTurn { player }
             | QuantityRef::CardsDrawnLastTurn { player }
             | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -18277,6 +18285,7 @@ pub fn quantity_ref_object_scope_read(qty: &QuantityRef) -> ObjectScopeRead {
         // Player-scoped quantities.
         | QuantityRef::HandSize { .. } | QuantityRef::LifeTotal { .. } | QuantityRef::GraveyardSize { .. }
         | QuantityRef::StartingLifeTotal { .. } | QuantityRef::StartingDeckSize { .. } | QuantityRef::LifeLost { .. } | QuantityRef::PartySize { .. }
+        | QuantityRef::VotesReceived { .. }
         | QuantityRef::Speed { .. } | QuantityRef::LifeGained { .. } | QuantityRef::CardsDrawnThisTurn { .. }
         | QuantityRef::CardsDrawnLastTurn { .. }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
@@ -32849,6 +32858,7 @@ fn quantity_ref_recipient_read_with(
         | QuantityRef::PartySize { player }
         | QuantityRef::Speed { player }
         | QuantityRef::LifeGained { basis: LifeGainBasis::ThisTurn(player) }
+        | QuantityRef::VotesReceived { player }
         | QuantityRef::CardsDrawnThisTurn { player }
         | QuantityRef::CardsDrawnLastTurn { player }
         | QuantityRef::OpponentSpellsCastSinceLastTurn { player }
@@ -34515,6 +34525,8 @@ pub enum VoteSubject {
     /// CR 701.38b: vote among the static `choices` words (existing behavior).
     #[default]
     Named,
+    /// CR 701.38b: player candidates relative to each voter.
+    Players { candidates: PlayerFilter },
     /// CR 701.38b: vote among objects matching `candidate_filter`, enumerated
     /// at resolution. `outcome_template` resolves once per winning object with
     /// that object injected as its single target (see
@@ -34535,8 +34547,8 @@ pub enum VoteVisibility {
     /// CR 701.38a procedure: votes are public as cast (existing behavior).
     #[default]
     Open,
-    /// Card-defined: each player votes secretly; tallies are withheld until all
-    /// have voted, then revealed simultaneously (Truth or Consequences).
+    /// Card-defined: each player votes secretly; ballots and tallies are withheld
+    /// until all have voted, then revealed together (Truth or Consequences).
     Secret,
 }
 
