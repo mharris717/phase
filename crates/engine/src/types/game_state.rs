@@ -57445,6 +57445,11 @@ impl GameState {
             }
         }
         for dt in clone.delayed_triggers.iter_mut() {
+            // CR 603.7e + CR 113.7a: no stamp names a pending delayed trigger's source
+            // in general, so name it: its exit record is read when the trigger fires.
+            if let Some(source) = dt.ability.trigger_source.as_mut() {
+                source.moved_ability_source = Some(source.ability_source());
+            }
             dt.ability
                 .clear_source_provenance_for_loop_recursive(dt.source_id);
             dt.provenance = DelayedInstallIdentity::LegacyDelayed;

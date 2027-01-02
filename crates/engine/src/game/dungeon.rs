@@ -685,7 +685,11 @@ fn room_of(entry: &StackEntry) -> Option<WaitingRoom> {
             dungeon: *dungeon,
             card: ability.trigger_source.as_ref()?.identity.reference,
         }),
-        _ => None,
+        StackEntryKind::TriggeredAbility { .. }
+        | StackEntryKind::ActivatedAbility { .. }
+        | StackEntryKind::KeywordAction { .. }
+        | StackEntryKind::Spell { .. }
+        | StackEntryKind::CombatDamage { .. } => None,
     }
 }
 

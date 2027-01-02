@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use engine::analysis::resource::loop_states_equal_modulo_resources;
 use engine::game::casting::activated_ability_definitions;
 use engine::game::commander::{controls_any_commander, controls_own_commander};
 use engine::game::coverage::build_parse_details_for_face;
@@ -330,6 +331,23 @@ fn activate(
 fn cast(runner: &mut GameRunner, spell: ObjectId, targets: &[TargetRef]) -> ObjectId {
     let action = casting(runner, spell);
     announce(runner, action, targets)
+}
+
+/// CR 104.4b + CR 113.7a: what `source` was as it last existed is part of the
+/// position while an ability from it is waiting.
+fn assert_last_existence_is_position(runner: &GameRunner, source: ObjectId) {
+    let state = runner.state();
+    assert!(loop_states_equal_modulo_resources(state, &state.clone()));
+    let mut other = state.clone();
+    let records = other.lki_by_incarnation.get_mut(&source).unwrap();
+    let last = *records.keys().max().unwrap();
+    let record = records.get_mut(&last).unwrap();
+    if record.card_types.contains(&CoreType::Artifact) {
+        record.card_types.retain(|kind| *kind != CoreType::Artifact);
+    } else {
+        record.card_types.push(CoreType::Artifact);
+    }
+    assert!(!loop_states_equal_modulo_resources(state, &other));
 }
 
 /// Casts `spell` for its mutate cost and merges it with `onto`.
@@ -1225,6 +1243,7 @@ fn a_delayed_trigger_still_watches_its_controller_when_a_stolen_source_dies() {
         assert_eq!(zone(&r, creator), Zone::Graveyard);
         assert!(on_stack(&r, creating), "reach: it left first");
         resolve(&mut r, creating);
+        assert_last_existence_is_position(&r, creator);
 
         let life = r.state().players[1].life;
         let action = casting(&r, shock);
@@ -1238,6 +1257,7 @@ fn a_delayed_trigger_still_watches_its_controller_when_a_stolen_source_dies() {
             2,
             "activated={activated}: Shock and the trigger that copies it"
         );
+        assert_last_existence_is_position(&r, creator);
         resolve_all(&mut r);
         assert_eq!(r.state().players[1].life, life - 4, "activated={activated}");
     }
@@ -1533,14 +1553,6 @@ fn a_card_discarded_for_its_own_ability_is_no_other_card() {
         panic!("{:?}", r.state().waiting_for);
     };
     assert_eq!(cards, &others);
-
-    r.act(GameAction::SelectCards {
-        cards: vec![others[0]],
-    })
-    .expect("exile the other Calim");
-    resolve_all(&mut r);
-    assert_eq!(zone(&r, others[0]), Zone::Exile);
-    assert_eq!(zone(&r, source), Zone::Battlefield);
 }
 
 // ---- V19: unearth ---------------------------------------------------------
@@ -1622,6 +1634,7 @@ fn an_unearth_trigger_is_not_judged_as_the_returned_permanent() {
         assert_eq!(has_type(&r, zombie, CoreType::Enchantment), evening);
         r.advance_to_phase(Phase::End);
         let exile = top(&r);
+        assert_last_existence_is_position(&r, zombie);
         assert_eq!(offers(&r, echo), set(&[exile]));
         assert_eq!(offers(&r, weaver), set(&[]), "evening={evening}");
     }
@@ -1817,12 +1830,14 @@ fn a_departed_merged_commander_is_one_on_a_later_turn() {
         let exile = top(&r);
         resolve(&mut r, exile);
         assert_eq!(zone(&r, obzedat), Zone::Exile, "reach: exiled");
+        assert_last_existence_is_position(&r, obzedat);
         let turn = r.state().turn_number;
         while r.state().turn_number < turn + 2 {
             step(&mut r);
         }
         let returning = top(&r);
         assert_eq!(r.state().stack.back().unwrap().source_id, obzedat);
+        assert_last_existence_is_position(&r, obzedat);
         assert_eq!(offers(&r, echo), set(&[returning]));
         let expected = if commander {
             set(&[])

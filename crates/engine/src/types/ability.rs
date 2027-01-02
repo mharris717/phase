@@ -1,6 +1,6 @@
 pub use phase_ast::types::ability::*;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::de;
@@ -6232,13 +6232,45 @@ impl ResolvedAbility {
     /// different object than the carrier's (an ability built for another source) loses
     /// the stamp with the rest of its provenance.
     pub(crate) fn clear_source_provenance_for_loop_recursive(&mut self, carrier_source: ObjectId) {
-        let kept = (self.source_id == carrier_source || self.source_id == ObjectId(0))
-            .then_some(self.source_incarnation)
-            .flatten();
-        self.clear_source_provenance();
-        self.source_incarnation = kept;
+        self.clear_source_provenance_for_loop(carrier_source, None);
         for (_, child) in self.child_links_mut() {
             child.clear_source_provenance_for_loop_recursive(carrier_source);
+        }
+    }
+
+    /// One node of [`Self::clear_source_provenance_for_loop_recursive`]; `carried`
+    /// is the identity-free context the node keeps in place of its source context.
+    ///
+    /// CR 113.7a + CR 603.7e: the object that is the ability's source is kept as a
+    /// pin where the stamp names another one: a delayed trigger whose creator moved
+    /// its source, or a trigger whose source had left. "From an artifact source"
+    /// reads that object's exit record, which is kept and ranked through the pin.
+    fn clear_source_provenance_for_loop(
+        &mut self,
+        carrier_source: ObjectId,
+        carried: Option<TriggerSourceContext>,
+    ) {
+        let names_carrier = |id: ObjectId| id == carrier_source || id == ObjectId(0);
+        let kept = names_carrier(self.source_id)
+            .then_some(self.source_incarnation)
+            .flatten();
+        let pinned = self.trigger_source.as_ref().and_then(|context| {
+            let source = context.ability_source();
+            let unstamped = context.identity.reference.object_id != ObjectId(0)
+                && kept.is_some_and(|stamp| stamp != source.incarnation);
+            (names_carrier(source.object_id)
+                && (context.moved_ability_source.is_some() || unstamped))
+                .then(|| ObjectIncarnationRef::of(ObjectId(0), source.incarnation))
+        });
+        self.clear_source_provenance();
+        self.source_incarnation = kept;
+        self.trigger_source = carried;
+        if pinned.is_some() {
+            self.trigger_source
+                .get_or_insert_with(|| {
+                    TriggerSourceContext::counters_only_projection(HashMap::new())
+                })
+                .moved_ability_source = pinned;
         }
     }
 
@@ -6252,12 +6284,7 @@ impl ResolvedAbility {
         carry: &impl Fn(&TriggerSourceContext) -> Option<TriggerSourceContext>,
     ) {
         let carried = self.trigger_source.as_ref().and_then(carry);
-        let kept = (self.source_id == carrier_source || self.source_id == ObjectId(0))
-            .then_some(self.source_incarnation)
-            .flatten();
-        self.clear_source_provenance();
-        self.source_incarnation = kept;
-        self.trigger_source = carried;
+        self.clear_source_provenance_for_loop(carrier_source, carried);
         for (_, child) in self.child_links_mut() {
             child.clear_source_provenance_for_loop_carrying_source(carrier_source, carry);
         }
@@ -6320,11 +6347,15 @@ impl ResolvedAbility {
     ///   it: `source_id` is the CARRIER's source, which normalization leaves in
     ///   place while it zeroes the ability's own; the first is kept only on
     ///   nodes of that source
-    ///   ([`Self::clear_source_provenance_for_loop_recursive`]).
+    ///   ([`Self::clear_source_provenance_for_loop_recursive`]);
+    /// - the object that is the ability's source, where that stamp names another
+    ///   one (CR 113.7a + CR 603.7e, `TriggerSourceContext::moved_ability_source`).
+    ///   Normalization keeps it without the object id, so the caller supplies
+    ///   that here too.
     ///
     /// Not visited here, each for a stated reason:
     ///
-    /// - `trigger_source`, `trigger_definition_ref` and
+    /// - the rest of `trigger_source`, `trigger_definition_ref` and
     ///   `context.triggering_spell` are erased with `source_id` by
     ///   `clear_source_provenance`. A trigger's `source_incarnation` is the
     ///   incarnation it observed its source at (`set_trigger_source_recursive`
@@ -6352,6 +6383,17 @@ impl ResolvedAbility {
             .chain(self.announced_source_incarnation.iter_mut())
         {
             f(source_id, incarnation);
+        }
+        if let Some(source) = self
+            .trigger_source
+            .as_mut()
+            .and_then(|context| context.moved_ability_source.as_mut())
+        {
+            let object_id = match source.object_id {
+                ObjectId(0) => source_id,
+                named => named,
+            };
+            f(object_id, &mut source.incarnation);
         }
         for pin in self
             .target_incarnations

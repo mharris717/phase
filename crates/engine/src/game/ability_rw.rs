@@ -4657,7 +4657,7 @@ fn filter_prop_operand_reads(prop: &FilterProp) -> RwProfile {
             to: AttachmentReferent::Host { .. },
         }
         | FilterProp::SharesQuality { .. }
-        | FilterProp::AbilitySource { .. }
+        | FilterProp::AbilitySource { filter: _ }
         | FilterProp::CastWithManaFrom { .. }
         | FilterProp::Targets { .. }
         | FilterProp::TargetsOnly { .. }

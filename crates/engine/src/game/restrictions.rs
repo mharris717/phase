@@ -3303,6 +3303,8 @@ fn you_control_subtype_count(
                 if obj.controller != player || !obj.is_phased_in() {
                     return false;
                 }
+                // CR 903.3b + CR 903.3c: a melded or merged permanent with a commander
+                // among its cards is a commander.
                 if subtype.eq_ignore_ascii_case("commander") {
                     return obj.is_commander_object();
                 }
