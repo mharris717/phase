@@ -3044,6 +3044,7 @@ pub(crate) fn stage_damage_lifelink_gain(
 /// again. A pause carries the kind of answer the batch is awaiting.
 /// An inline substitute invalidates later readings, but the current hit's
 /// own gain is already a result of that hit.
+#[allow(clippy::too_many_arguments)]
 fn stage_earlier_apnap_lifelink(
     state: &mut GameState,
     legs: &mut [PendingCombatLeg],
@@ -3348,11 +3349,13 @@ fn follow_up_gains_before_leg(
     let floored = |follow_up: &FollowUpGain| {
         replacement::shares_life_total(state, *player, follow_up.gain.controller)
     };
+    // APNAP order, so the last floored chooser is the latest one.
+    gains.sort_by_key(|follow_up| follow_up.chooser);
     let latest = gains
         .iter()
+        .rev()
         .filter(|follow_up| floored(follow_up))
-        .filter_map(|follow_up| follow_up.chooser)
-        .max();
+        .find_map(|follow_up| follow_up.chooser);
     gains.retain(|follow_up| {
         floored(follow_up)
             || follow_up
@@ -3360,7 +3363,6 @@ fn follow_up_gains_before_leg(
                 .zip(latest)
                 .is_some_and(|(chooser, latest)| chooser < latest)
     });
-    gains.sort_by_key(|follow_up| follow_up.chooser);
     gains
 }
 
