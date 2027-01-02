@@ -2,7 +2,8 @@
 //! it to N instead" (Worship, Ali from Cairo, Angel's Grace) replaces what the
 //! damage does to the life total. The damage itself is dealt in full, damage
 //! from several sources at once cannot together pass the floor, and life gained
-//! in the same damage event counts (CR 120.4d).
+//! in the same damage event counts (CR 120.4d): the floor judges each loss
+//! against the total the event began with and the gains the event holds.
 
 use engine::game::combat::AttackTarget;
 use engine::game::effects::deal_damage::DivisionDamage;
@@ -11,15 +12,55 @@ use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
 use engine::types::format::FormatConfig;
-use engine::types::game_state::WaitingFor;
+use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::keywords::Keyword;
+use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
 
+const WURMCOIL_ENGINE: &str = "Deathtouch, lifelink\nWhen this creature dies, create a 3/3 colorless Phyrexian Wurm artifact creature token with deathtouch and a 3/3 colorless Phyrexian Wurm artifact creature token with lifelink.";
+const PHIAL_OF_GALADRIEL: &str = "If you would draw a card while you have no cards in hand, draw two cards instead.\nIf you would gain life while you have 5 or less life, you gain twice that much life instead.\n{T}: Add one mana of any color.";
+const LEYLINE_OF_HOPE: &str = "If this card is in your opening hand, you may begin the game with it on the battlefield.\nIf you would gain life, you gain that much life plus 1 instead.\nAs long as you have at least 7 life more than your starting life total, creatures you control get +2/+2.";
+const BOON_REFLECTION: &str = "If you would gain life, you gain twice that much life instead.";
+const ANGELS_GRACE: &str = "Split second (As long as this spell is on the stack, players can't cast spells or activate abilities that aren't mana abilities.)\nYou can't lose the game this turn and your opponents can't win the game this turn. Until end of turn, damage that would reduce your life total to less than 1 reduces it to 1 instead.";
+const SIGN_IN_BLOOD: &str = "Target player draws two cards and loses 2 life.";
+const BASILISK_COLLAR: &str = "Equipped creature has deathtouch and lifelink. (Any amount of damage it deals to a creature is enough to destroy it. Damage dealt by this creature also causes you to gain that much life.)\nEquip {2}";
+const PRODIGAL_PYROMANCER: &str = "{T}: This creature deals 1 damage to any target.";
+const TAINTED_REMEDY: &str =
+    "If an opponent would gain life, that player loses that much life instead.";
+const KAMAHL_PIT_FIGHTER: &str = "Haste (This creature can attack and {T} as soon as it comes under your control.)\n{T}: Kamahl deals 3 damage to any target.";
+const HARMS_WAY: &str = "The next 2 damage that a source of your choice would deal to you and/or permanents you control this turn is dealt to any target instead.";
 const WORSHIP: &str = "If you control a creature, damage that would reduce your life total to less than 1 reduces it to 1 instead.";
 const ALI_FROM_CAIRO: &str =
     "Damage that would reduce your life total to less than 1 reduces it to 1 instead.";
+
+fn wurmcoil_engine(scenario: &mut GameScenario, player: PlayerId) -> ObjectId {
+    scenario
+        .add_creature(player, "Wurmcoil Engine", 6, 6)
+        .from_oracle_text_with_keywords(&["deathtouch", "lifelink"], WURMCOIL_ENGINE)
+        .id()
+}
+
+fn sunstriker(scenario: &mut GameScenario, player: PlayerId) -> ObjectId {
+    scenario
+        .add_creature(player, "Ajani's Sunstriker", 2, 2)
+        .with_keyword(Keyword::Lifelink)
+        .id()
+}
+
+/// Pass priority until the defending side is asked to block.
+fn pass_to_blocks(runner: &mut GameRunner) {
+    while !matches!(
+        runner.state().waiting_for,
+        WaitingFor::DeclareBlockers { .. }
+    ) {
+        runner
+            .act(GameAction::PassPriority)
+            .expect("priority passes to blocks");
+    }
+}
 
 /// Declare `attackers` against P1 and drive combat damage with no blocks.
 fn attack_p1(runner: &mut GameRunner, attackers: &[ObjectId]) {
@@ -59,18 +100,24 @@ fn worship_holds_against_two_simultaneous_attackers() {
 fn life_floor_leaves_lifelink_the_full_damage() {
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
-    let attacker = scenario
-        .add_creature(P0, "Lifelinker", 5, 5)
-        .with_keyword(Keyword::Lifelink)
-        .id();
+    let attacker = wurmcoil_engine(&mut scenario, P0);
     scenario.add_creature_from_oracle(P1, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
     scenario.with_life(P0, 20).with_life(P1, 3);
     let mut runner = scenario.build();
 
     attack_p1(&mut runner, &[attacker]);
 
+    let gained = runner.life(P0) - 20;
+    assert_eq!(gained, 6, "lifelink gains the damage, not the life lost");
+    let dealt: u32 = runner
+        .state()
+        .damage_dealt_this_turn
+        .iter()
+        .filter(|record| record.target == TargetRef::Player(P1))
+        .map(|record| record.amount)
+        .sum();
+    assert_eq!(dealt, 6, "the damage is dealt in full");
     assert_eq!(runner.life(P1), 1);
-    assert_eq!(runner.life(P0), 25);
 }
 
 /// CR 810.9a: a Two-Headed Giant team shares one life total, so a floor on one
@@ -165,7 +212,7 @@ fn awe_strike_against_two_attackers(first_power: i32) -> (GameRunner, Vec<i32>) 
 fn life_floor_counts_life_gained_from_prevented_damage() {
     let (runner, changes) = awe_strike_against_two_attackers(5);
 
-    assert_eq!(changes, vec![5, -5]);
+    assert_eq!(changes, vec![-5, 5]);
     assert_eq!(runner.life(P1), 2);
 }
 
@@ -174,7 +221,7 @@ fn life_floor_counts_life_gained_from_prevented_damage() {
 fn life_floor_applies_to_the_net_of_damage_and_gain() {
     let (runner, changes) = awe_strike_against_two_attackers(10);
 
-    assert_eq!(changes, vec![5, -6]);
+    assert_eq!(changes, vec![-6, 5]);
     assert_eq!(runner.life(P1), 1);
 }
 
@@ -187,10 +234,7 @@ fn life_floor_counts_lifelink_gained_at_the_same_time() {
     let unblocked = scenario.add_vanilla(P0, 5, 5);
     let blocked = scenario.add_vanilla(P0, 1, 9);
     scenario.add_creature_from_oracle(P1, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
-    let blocker = scenario
-        .add_creature(P1, "Lifelinker", 6, 6)
-        .with_keyword(Keyword::Lifelink)
-        .id();
+    let blocker = wurmcoil_engine(&mut scenario, P1);
     scenario.with_life(P1, 2);
     let mut runner = scenario.build();
 
@@ -207,7 +251,7 @@ fn life_floor_counts_lifelink_gained_at_the_same_time() {
         .expect("block is legal");
     let outcome = runner.combat_damage();
 
-    assert_eq!(life_changes(outcome.events(), P1), vec![6, -5]);
+    assert_eq!(life_changes(outcome.events(), P1), vec![-5, 6]);
     assert_eq!(runner.life(P1), 3);
 }
 
@@ -346,4 +390,558 @@ fn life_floor_ordering_choice_resumes_combat() {
 
     assert_eq!(runner.life(P1), 1);
     assert_eq!(runner.state().phase, Phase::EndCombat);
+}
+
+/// P1 at 2 with Worship, Phial of Galadriel and Ajani's Sunstriker, holding Awe
+/// Strikes, attacked by a Colossapede for each of `powers`.
+struct PhialBoard {
+    runner: GameRunner,
+    attackers: Vec<ObjectId>,
+    striker: ObjectId,
+    awe_strikes: Vec<ObjectId>,
+}
+
+fn phial_board(leyline: bool, powers: &[i32], players: u8) -> PhialBoard {
+    let mut scenario = if players == 2 {
+        GameScenario::new()
+    } else {
+        GameScenario::new_n_player(players, 42)
+    };
+    scenario.at_phase(Phase::PreCombatMain);
+    let attackers = powers
+        .iter()
+        .map(|&power| scenario.add_creature(P0, "Colossapede", power, 5).id())
+        .collect();
+    scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
+    scenario.add_artifact_from_oracle(P1, "Phial of Galadriel", PHIAL_OF_GALADRIEL);
+    if leyline {
+        scenario.add_enchantment_from_oracle(P1, "Leyline of Hope", LEYLINE_OF_HOPE);
+    }
+    let striker = sunstriker(&mut scenario, P1);
+    let awe_strikes = (0..2)
+        .map(|_| {
+            scenario
+                .add_spell_to_hand_from_oracle(P1, "Awe Strike", true, AWE_STRIKE)
+                .id()
+        })
+        .collect();
+    scenario.with_life(P1, 2);
+    PhialBoard {
+        runner: scenario.build(),
+        attackers,
+        striker,
+        awe_strikes,
+    }
+}
+
+impl PhialBoard {
+    /// Attack, Awe Strike the first `prevented` attackers, block the first one
+    /// with the Sunstriker if `block`, and run combat damage. Returns its events.
+    fn fight(&mut self, prevented: usize, block: bool) -> Vec<GameEvent> {
+        let attacks: Vec<_> = self
+            .attackers
+            .iter()
+            .map(|&id| (id, AttackTarget::Player(P1)))
+            .collect();
+        self.runner.advance_to_combat();
+        self.runner
+            .declare_attackers(&attacks)
+            .expect("attack is legal");
+        for index in 0..prevented {
+            self.runner
+                .act(GameAction::PassPriority)
+                .expect("the active player passes");
+            self.runner
+                .cast(self.awe_strikes[index])
+                .target_object(self.attackers[index])
+                .resolve();
+        }
+        pass_to_blocks(&mut self.runner);
+        let blocks: Vec<_> = block
+            .then_some((self.striker, self.attackers[0]))
+            .into_iter()
+            .collect();
+        self.runner
+            .declare_blockers(&blocks)
+            .expect("block is legal");
+        self.runner.combat_damage().events().to_vec()
+    }
+}
+
+/// Save the game and load it again.
+fn reload(runner: &GameRunner) -> GameRunner {
+    let json = serde_json::to_string(runner.state()).expect("the prompt saves");
+    GameRunner::from_state(serde_json::from_str(&json).expect("the save loads"))
+}
+
+/// Answer each ordering choice by applying the replacement named next in `order`
+/// first, after saving and loading the prompt. Appends the events.
+fn answer_choices(runner: &mut GameRunner, order: &[&str], events: &mut Vec<GameEvent>) -> usize {
+    let mut answered = 0;
+    while let WaitingFor::ReplacementChoice { candidates, .. } = runner.state().waiting_for.clone()
+    {
+        *runner = reload(runner);
+        let name = order[answered];
+        let index = candidates
+            .iter()
+            .position(|candidate| format!("{candidate:?}").contains(name))
+            .unwrap_or_else(|| panic!("{name} is not offered: {candidates:?}"));
+        let result = runner
+            .act(GameAction::ChooseReplacement { index })
+            .expect("a listed choice");
+        events.extend(result.events);
+        answered += 1;
+    }
+    answered
+}
+
+/// CR 120.4c + CR 616.1: the prevention's gain and the lifelink gain belong to
+/// one damage event, so Phial of Galadriel doubles both while the player is still
+/// at 2: 2 + 10 + 4 - 5.
+#[test]
+fn life_floor_doubles_every_gain_of_the_damage_event() {
+    let mut board = phial_board(false, &[5, 5], 2);
+
+    let events = board.fight(1, true);
+
+    assert_eq!(life_changes(&events, P1), vec![-5, 10, 4]);
+    assert_eq!(board.runner.life(P1), 11);
+}
+
+/// CR 616.1: each of the two gains asks its own ordering, and the floor counts
+/// what was chosen, across a save and load at each prompt.
+#[test]
+fn life_floor_counts_each_gain_as_its_player_ordered_it() {
+    let cases = [
+        (["Leyline", "Leyline"], 15),
+        (["Phial", "Phial"], 13),
+        (["Leyline", "Phial"], 14),
+        (["Phial", "Leyline"], 14),
+    ];
+    for (order, life) in cases {
+        let mut board = phial_board(true, &[5, 5], 2);
+        let mut events = board.fight(1, true);
+
+        let answered = answer_choices(&mut board.runner, &order, &mut events);
+        board.runner.combat_damage();
+
+        assert_eq!(answered, 2, "{order:?}");
+        assert_eq!(board.runner.life(P1), life, "{order:?}");
+        assert_eq!(board.runner.state().phase, Phase::EndCombat, "{order:?}");
+    }
+}
+
+/// CR 120.4d: two preventions each hold their gain for the same event, and the
+/// floor counts both: 2 - 25 + 12 + 12.
+#[test]
+fn life_floor_holds_two_prevention_gains_together() {
+    let mut board = phial_board(true, &[5, 5, 30], 2);
+    let mut events = board.fight(2, false);
+
+    let answered = answer_choices(&mut board.runner, &["Leyline", "Leyline"], &mut events);
+    board.runner.combat_damage();
+
+    assert_eq!(answered, 2);
+    assert_eq!(board.runner.life(P1), 1);
+}
+
+/// CR 104.3a + CR 616.1: the player conceding at their own ordering prompt drops
+/// their gain and their loss, and combat finishes for the rest.
+#[test]
+fn concede_at_the_prevention_gain_choice_finishes_combat() {
+    let mut board = phial_board(true, &[5, 5], 3);
+    board.fight(1, true);
+    assert!(matches!(
+        board.runner.state().waiting_for,
+        WaitingFor::ReplacementChoice { player: P1, .. }
+    ));
+
+    board
+        .runner
+        .act(GameAction::Concede { player_id: P1 })
+        .expect("a player may concede");
+    board.runner.combat_damage();
+
+    assert!(board.runner.state().players[1].is_eliminated);
+    assert!(
+        !matches!(
+            board.runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ),
+        "{:?}",
+        board.runner.state().waiting_for
+    );
+    assert!(board.runner.state().pending_combat_lifelink.is_none());
+}
+
+/// A bystander conceding at the prompt leaves the choice and its result alone.
+#[test]
+fn a_bystander_conceding_keeps_the_gain_choice() {
+    let mut board = phial_board(true, &[5, 5], 3);
+    let mut events = board.fight(1, true);
+    board
+        .runner
+        .act(GameAction::Concede {
+            player_id: PlayerId(2),
+        })
+        .expect("a player may concede");
+
+    let answered = answer_choices(&mut board.runner, &["Leyline", "Leyline"], &mut events);
+    board.runner.combat_damage();
+
+    assert_eq!(answered, 2);
+    assert_eq!(board.runner.life(P1), 15);
+}
+
+/// Awe Strike cast by the attacking player gains them the life: the floored
+/// player holds no gain from it and loses down to 1.
+#[test]
+fn life_floor_ignores_a_prevention_gain_of_another_player() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let first = scenario.add_vanilla(P0, 5, 5);
+    let second = scenario.add_vanilla(P0, 5, 5);
+    scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
+    scenario.add_vanilla(P1, 0, 1);
+    let awe_strike = scenario
+        .add_spell_to_hand_from_oracle(P0, "Awe Strike", true, AWE_STRIKE)
+        .id();
+    scenario.with_life(P0, 20).with_life(P1, 2);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (first, AttackTarget::Player(P1)),
+            (second, AttackTarget::Player(P1)),
+        ])
+        .expect("attack is legal");
+    runner.cast(awe_strike).target_object(second).resolve();
+    runner.pass_both_players();
+    runner.declare_blockers(&[]).expect("no blocks is legal");
+    runner.combat_damage();
+
+    assert_eq!(runner.life(P1), 1);
+    assert_eq!(runner.life(P0), 25);
+}
+
+/// A floor protects a total that was at least 1 when the damage event began.
+/// This one was 0, so a gain in the same event doesn't bring it under the floor:
+/// 0 + 2 - 5.
+#[test]
+fn life_floor_does_not_catch_a_player_who_started_below_it() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let unblocked = scenario.add_vanilla(P0, 5, 5);
+    let blocked = scenario.add_vanilla(P0, 1, 5);
+    let sign_in_blood = scenario
+        .add_spell_to_hand_from_oracle(P0, "Sign in Blood", false, SIGN_IN_BLOOD)
+        .id();
+    let grace = scenario
+        .add_spell_to_hand(P1, "Angel's Grace", true)
+        .from_oracle_text_with_keywords(&["Split second"], ANGELS_GRACE)
+        .id();
+    let striker = sunstriker(&mut scenario, P1);
+    scenario.with_library_top(P1, &["First", "Second"]);
+    scenario.with_life(P1, 2);
+    let mut runner = scenario.build();
+
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    runner.cast(grace).resolve();
+    runner.cast(sign_in_blood).target_player(P1).resolve();
+    assert_eq!(runner.life(P1), 0);
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (unblocked, AttackTarget::Player(P1)),
+            (blocked, AttackTarget::Player(P1)),
+        ])
+        .expect("attack is legal");
+    runner.pass_both_players();
+    runner
+        .declare_blockers(&[(striker, blocked)])
+        .expect("block is legal");
+    runner.combat_damage();
+
+    assert_eq!(runner.life(P1), -3);
+    assert!(!runner.state().players[1].is_eliminated);
+}
+
+/// Equip the Collar on the battlefield to `creature` through its ability.
+fn equip(runner: &mut GameRunner, collar: ObjectId, creature: ObjectId) {
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: collar,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("Equip {2} is activatable");
+    runner.resolve_top();
+    if matches!(
+        runner.state().waiting_for,
+        WaitingFor::TargetSelection { .. }
+    ) {
+        runner
+            .act(GameAction::SelectTargets {
+                targets: vec![TargetRef::Object(creature)],
+            })
+            .expect("a legal creature to equip");
+        runner.resolve_top();
+    }
+    assert!(runner.state().objects[&creature]
+        .keywords
+        .contains(&Keyword::Lifelink));
+}
+
+/// P0 at 1 with Ali from Cairo equips Basilisk Collar to Prodigal Pyromancer,
+/// has `modifiers` among their life-gain replacements, and pings themself.
+fn collar_self_ping(modifiers: &[(&str, &str)]) -> GameRunner {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_from_oracle(P0, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+    let pyromancer = scenario
+        .add_creature_from_oracle(P0, "Prodigal Pyromancer", 1, 1, PRODIGAL_PYROMANCER)
+        .id();
+    let collar = scenario
+        .add_artifact_from_oracle(P0, "Basilisk Collar", BASILISK_COLLAR)
+        .with_subtypes(vec!["Equipment"])
+        .id();
+    for (name, text) in modifiers {
+        scenario.add_enchantment_from_oracle(P0, name, text);
+    }
+    scenario.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]); 2],
+    );
+    scenario.with_life(P0, 1);
+    let mut runner = scenario.build();
+
+    equip(&mut runner, collar, pyromancer);
+    runner.activate(pyromancer, 0).target_player(P0).resolve();
+    runner
+}
+
+/// CR 702.15b + CR 120.4c: the ping's lifelink gain is part of the same damage
+/// event as its life loss, so nothing reduces the total below 1: 1 - 1 + 1.
+#[test]
+fn life_floor_counts_the_lifelink_of_the_hit_it_judges() {
+    let runner = collar_self_ping(&[]);
+
+    assert_eq!(runner.life(P0), 1);
+    assert!(!runner.state().players[0].is_eliminated);
+}
+
+/// A gain that a replacement changes is counted as changed: 1 - 1 + 2.
+#[test]
+fn life_floor_counts_a_replaced_lifelink_gain() {
+    let runner = collar_self_ping(&[("Boon Reflection", BOON_REFLECTION)]);
+
+    assert_eq!(runner.life(P0), 2);
+}
+
+/// Two replacements on the ping's gain ask their order after the loss, across a
+/// save and load.
+#[test]
+fn life_floor_leaves_the_lifelink_ordering_choice_to_its_player() {
+    for (first, life) in [("Boon Reflection", 3), ("Leyline", 4)] {
+        let mut runner = collar_self_ping(&[
+            ("Boon Reflection", BOON_REFLECTION),
+            ("Leyline of Hope", LEYLINE_OF_HOPE),
+        ]);
+
+        let answered = answer_choices(&mut runner, &[first], &mut Vec::new());
+
+        assert_eq!(answered, 1, "{first}");
+        assert_eq!(runner.life(P0), life, "{first}");
+    }
+}
+
+/// CR 810.9a: a teammate's lifelink gain is life for the shared total, and the
+/// floor counts it: 2 + 2 - 3.
+#[test]
+fn life_floor_counts_a_teammate_lifelink_gain() {
+    const DEFENDER: PlayerId = PlayerId(2);
+    const TEAMMATE: PlayerId = PlayerId(3);
+    let mut scenario = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let unblocked = scenario.add_vanilla(P0, 5, 5);
+    let blocked = scenario.add_vanilla(P0, 1, 5);
+    scenario.add_creature_from_oracle(DEFENDER, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+    let striker = sunstriker(&mut scenario, TEAMMATE);
+    scenario.with_life(DEFENDER, 1).with_life(TEAMMATE, 1);
+    let mut runner = scenario.build();
+
+    runner.advance_to_combat();
+    runner
+        .declare_attackers(&[
+            (unblocked, AttackTarget::Player(DEFENDER)),
+            (blocked, AttackTarget::Player(DEFENDER)),
+        ])
+        .expect("attack is legal");
+    pass_to_blocks(&mut runner);
+    // CR 805.10d: the defending team blocks; the engine asks each teammate.
+    runner
+        .declare_blockers(&[])
+        .expect("the defender blocks nothing");
+    runner
+        .declare_blockers(&[(striker, blocked)])
+        .expect("a teammate may block");
+    runner.combat_damage();
+
+    assert_eq!(
+        engine::game::players::team_life_total(runner.state(), DEFENDER),
+        1
+    );
+}
+
+/// CR 616.1: the loss keeps what the event holds while its ordering waits, across
+/// a save and load. Doubling first floors 20 to 3; the floor first loses 3,
+/// doubled to 6.
+#[test]
+fn life_floor_ordering_keeps_the_held_gain_across_a_pause() {
+    for (floor_first, life) in [(false, 1), (true, -2)] {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let unblocked = scenario.add_vanilla(P0, 10, 10);
+        let blocked = scenario.add_vanilla(P0, 1, 5);
+        scenario.add_creature_from_oracle(P0, "Bloodletter of Aclazotz", 2, 4, BLOODLETTER);
+        scenario.add_creature_from_oracle(P1, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+        let striker = sunstriker(&mut scenario, P1);
+        scenario.with_life(P1, 2);
+        let mut runner = scenario.build();
+
+        runner.advance_to_combat();
+        runner
+            .declare_attackers(&[
+                (unblocked, AttackTarget::Player(P1)),
+                (blocked, AttackTarget::Player(P1)),
+            ])
+            .expect("attack is legal");
+        runner.pass_both_players();
+        runner
+            .declare_blockers(&[(striker, blocked)])
+            .expect("block is legal");
+        runner.combat_damage();
+
+        let mut runner = reload(&runner);
+        let WaitingFor::ReplacementChoice { candidates, .. } = runner.state().waiting_for.clone()
+        else {
+            panic!(
+                "expected an ordering choice, got {:?}",
+                runner.state().waiting_for
+            );
+        };
+        let index = candidates
+            .iter()
+            .position(|candidate| {
+                format!("{candidate:?}").contains("Ali from Cairo") == floor_first
+            })
+            .expect("both are listed");
+        runner
+            .act(GameAction::ChooseReplacement { index })
+            .expect("a listed choice");
+        runner.combat_damage();
+
+        assert_eq!(runner.life(P1), life, "floor first: {floor_first}");
+    }
+}
+
+/// A game with no floor on the battlefield asks nothing about floors when damage
+/// costs life.
+#[test]
+fn life_floor_costs_nothing_without_a_floor_in_play() {
+    let checks = |worship_zone: Option<Zone>| {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_vanilla(P1, 0, 1);
+        match worship_zone {
+            Some(Zone::Battlefield) => {
+                scenario.add_enchantment_from_oracle(P1, "Worship", WORSHIP);
+            }
+            Some(_) => {
+                scenario
+                    .add_spell_to_hand_from_oracle(P1, "Worship", false, WORSHIP)
+                    .as_enchantment();
+            }
+            None => {}
+        }
+        let bolt = scenario.add_bolt_to_hand(P0);
+        let mut runner = scenario.build();
+        let (_, work) = engine::game::replacement::measure_replacement_work(|| {
+            runner.cast(bolt).target_player(P1).resolve();
+        });
+        work.life_floor_checks
+    };
+
+    assert_eq!(checks(None), 0);
+    assert_eq!(checks(Some(Zone::Hand)), 0);
+    assert!(checks(Some(Zone::Battlefield)) > 0);
+}
+
+/// A lifelink gain that a replacement turns into a loss (Tainted Remedy) is not
+/// life the event holds: the floor stops the ping at 1, and the Remedy's own
+/// loss, which no damage causes, takes the last point.
+#[test]
+fn life_floor_does_not_count_a_lifelink_gain_turned_into_a_loss() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_from_oracle(P0, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+    let pyromancer = scenario
+        .add_creature_from_oracle(P0, "Prodigal Pyromancer", 1, 1, PRODIGAL_PYROMANCER)
+        .id();
+    let collar = scenario
+        .add_artifact_from_oracle(P0, "Basilisk Collar", BASILISK_COLLAR)
+        .with_subtypes(vec!["Equipment"])
+        .id();
+    scenario.add_enchantment_from_oracle(P1, "Tainted Remedy", TAINTED_REMEDY);
+    scenario.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]); 2],
+    );
+    scenario.with_life(P0, 1);
+    let mut runner = scenario.build();
+
+    equip(&mut runner, collar, pyromancer);
+    let outcome = runner.activate(pyromancer, 0).target_player(P0).resolve();
+
+    assert_eq!(life_changes(outcome.events(), P0), vec![-1]);
+    assert_eq!(outcome.state().players[0].life, 0);
+}
+
+/// CR 614.9 + CR 702.15b: Harm's Way splits one lifelink hit into two. Only 1
+/// damage reaches the floored player, and the whole 3 life is gained in the same
+/// event: 1 - 1 + 3.
+#[test]
+fn life_floor_counts_the_lifelink_of_a_split_hit() {
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    scenario.add_creature_from_oracle(P0, "Ali from Cairo", 0, 1, ALI_FROM_CAIRO);
+    let kamahl = scenario
+        .add_creature(P0, "Kamahl, Pit Fighter", 6, 1)
+        .from_oracle_text_with_keywords(&["haste"], KAMAHL_PIT_FIGHTER)
+        .id();
+    let collar = scenario
+        .add_artifact_from_oracle(P0, "Basilisk Collar", BASILISK_COLLAR)
+        .with_subtypes(vec!["Equipment"])
+        .id();
+    let harms_way = scenario
+        .add_spell_to_hand_from_oracle(P0, "Harm's Way", true, HARMS_WAY)
+        .id();
+    scenario.with_mana_pool(
+        P0,
+        vec![ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]); 2],
+    );
+    scenario.with_life(P0, 1).with_life(P1, 20);
+    let mut runner = scenario.build();
+
+    equip(&mut runner, collar, kamahl);
+    runner.cast(harms_way).target_player(P1).resolve();
+    runner
+        .act(GameAction::ChooseDamageSource { source: kamahl })
+        .expect("Harm's Way asks for its source");
+    runner.activate(kamahl, 0).target_player(P0).resolve();
+
+    assert_eq!(runner.life(P1), 18);
+    assert_eq!(runner.life(P0), 3);
 }

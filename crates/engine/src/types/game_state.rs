@@ -35482,6 +35482,10 @@ pub struct PendingCombatLifelink {
     /// Phase C and emitted AFTER the lifelink gains — the position it occupies
     /// today. Carried so a pause cannot reorder it ahead of a resumed gain.
     pub damage_to_players: Vec<GameEvent>,
+    /// CR 120.4c: each player's total as the damage event began, while a life
+    /// floor exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_start_life: Vec<(PlayerId, i32)>,
     /// CR 615.5 + CR 615.13: each shield's aggregate prevented amount, so the
     /// completion tail can fire every rider exactly once against the amount THIS
     /// batch prevented. A `Vec` rather than the producer's `HashMap`: an enum key
@@ -69813,6 +69817,7 @@ mod tests {
             sub_step: CombatDamageSubStep::Regular,
             replacement: None,
             phase_c_remnant: None,
+            event_start_life: Vec::new(),
         })
     }
 

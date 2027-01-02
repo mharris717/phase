@@ -2176,6 +2176,9 @@ pub struct SplitLifelinkResults {
     pub awaiting: Option<PlayerId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged: Vec<crate::types::game_state::PendingLifelinkGain>,
+    /// CR 120.4c: each player's total as the event began, while a life floor exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_life: Vec<(PlayerId, i32)>,
 }
 
 /// Where a batch came from determines how it reports prevented damage and

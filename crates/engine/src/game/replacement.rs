@@ -41,6 +41,7 @@ use crate::types::ability::{DamageGuardReading, SettledDamageGuard};
 use crate::types::display_only::DisplayOnly;
 use crate::types::events::{DamageResultSource, GameEvent, PreventedHit};
 use crate::types::game_state::add_prevented_share;
+use crate::types::game_state::PendingLifelinkGain;
 use crate::types::game_state::{
     CastingVariant, CombatPreventionTally, DrainStatus, GameState, HeldBatchRider, LiminalEntry,
     LiminalEntryKind, NamedChoiceSource, NamedChoiceSourceBinding, ParentTargetOccurrences,
@@ -64,6 +65,7 @@ use crate::types::keywords::{
 };
 use crate::types::mana::{ManaColor, ManaType, ManaTypeSet, StepEndManaAction, UnitDisposition};
 use crate::types::player::PlayerId;
+use crate::types::proposed_event::DamageEventLife;
 use crate::types::proposed_event::{
     AppliedReplacementKey, BoundSearchFoundCandidate, BoundSearchFoundDisposition,
     BoundSearchFoundGrant, CopyTokenSpec, CounterCause, CounterMoveStage, CounterPlacement,
@@ -4602,11 +4604,14 @@ fn damage_done_applier(
         if let DamageModification::LifeFloor { minimum } = modification {
             let mut event = event;
             if let ProposedEvent::LifeLoss {
-                player_id, amount, ..
+                player_id,
+                amount,
+                damage_event,
+                ..
             } = &mut event
             {
-                let life = crate::game::players::team_life_total(state, *player_id);
-                *amount = floored_loss(life, *amount, minimum);
+                let totals = FloorTotals::read(state, *player_id, *damage_event);
+                *amount = totals.floored_loss(*amount, minimum);
             }
             return ApplyResult::Modified(event);
         }
@@ -7391,6 +7396,7 @@ fn lose_life_applier(
             amount,
             applied,
             damage_source,
+            damage_event,
         } = event
         else {
             return ApplyResult::Modified(event);
@@ -7410,6 +7416,7 @@ fn lose_life_applier(
             amount: new_amount,
             applied,
             damage_source,
+            damage_event,
         });
     }
 
@@ -7423,6 +7430,7 @@ fn lose_life_applier(
                 amount,
                 applied,
                 damage_source,
+                damage_event,
             },
             Effect::LoseLife {
                 amount: replacement_amount,
@@ -7436,6 +7444,7 @@ fn lose_life_applier(
                     amount: new_amount,
                     applied: applied.clone(),
                     damage_source: *damage_source,
+                    damage_event: *damage_event,
                 });
             }
         }
@@ -15901,37 +15910,37 @@ fn find_applicable_replacements_for_batch(
     // CR 120.4c: a life floor changes what damage that was dealt does to a life
     // total, so it is offered on the life loss that damage results in, where the
     // affected player orders it against other effects on that loss (CR 616.1).
-    match event {
-        ProposedEvent::Damage { .. } => {
-            candidates.retain(|&rid| life_floor_minimum(state, rid).is_none());
-        }
-        ProposedEvent::LifeLoss {
-            player_id,
-            amount,
-            damage_source: DamageResultSource(Some(source_id)),
-            ..
-        } => {
-            let life = crate::game::players::team_life_total(state, *player_id);
-            for (rid, minimum) in life_floors(state, *player_id, *source_id, *amount) {
-                if life_floor_applies(life, *amount, minimum)
-                    && !event.already_applied(&rid)
-                    && !spent_by_event.contains(&rid)
-                    && !candidates.contains(&rid)
-                {
-                    candidates.push(rid);
-                }
+    if matches!(event, ProposedEvent::Damage { .. }) {
+        candidates.retain(|&rid| life_floor_minimum(state, rid).is_none());
+    }
+    if let ProposedEvent::LifeLoss {
+        player_id,
+        amount,
+        damage_source: DamageResultSource(Some(source_id)),
+        damage_event,
+        ..
+    } = event
+    {
+        let totals = FloorTotals::read(state, *player_id, *damage_event);
+        for (rid, minimum) in life_floors(state, *player_id, *source_id, *amount) {
+            if totals.floor_applies(*amount, minimum)
+                && !event.already_applied(&rid)
+                && !spent_by_event.contains(&rid)
+                && !candidates.contains(&rid)
+            {
+                candidates.push(rid);
             }
         }
-        _ => {}
     }
     candidates
 }
 
 pub(crate) fn life_floor_minimum(state: &GameState, rid: ReplacementId) -> Option<i32> {
-    match damage_modification_for_rid(state, rid) {
-        Some(DamageModification::LifeFloor { minimum }) => Some(minimum),
-        _ => None,
-    }
+    let Some(DamageModification::LifeFloor { minimum }) = damage_modification_for_rid(state, rid)
+    else {
+        return None;
+    };
+    Some(minimum)
 }
 
 /// CR 120.4c: the life floors guarding `player_id` against `amount` damage from
@@ -15945,9 +15954,10 @@ fn life_floors(
     source_id: ObjectId,
     amount: u32,
 ) -> Vec<(ReplacementId, i32)> {
-    // Most games have no floor. Don't pay for discovery then: every damage-caused
-    // life loss asks.
-    if !any_life_floor_exists(state) {
+    let floating = state.pending_damage_replacements.iter().any(is_life_floor);
+    let hosted = functioning_life_floors(state);
+    // Most games have no floor, and every damage-caused life loss asks.
+    if !floating && hosted.is_empty() {
         return Vec::new();
     }
     let sharers = if crate::game::topology::has_shared_life(state, player_id) {
@@ -15955,36 +15965,94 @@ fn life_floors(
     } else {
         Vec::new()
     };
-    std::iter::once(player_id)
-        .chain(sharers)
-        .flat_map(|member| {
-            let probe = ProposedEvent::Damage {
-                source_id,
-                target: TargetRef::Player(member),
-                amount,
-                is_combat: false,
-                applied: Default::default(),
-                source_name: None,
-                source_incarnation: None,
-            };
+    let mut floors = Vec::new();
+    for member in std::iter::once(player_id).chain(sharers) {
+        let probe = ProposedEvent::Damage {
+            source_id,
+            target: TargetRef::Player(member),
+            amount,
+            is_combat: false,
+            applied: Default::default(),
+            source_name: None,
+            source_incarnation: None,
+        };
+        count_replacement_work(|work| work.life_floor_checks += 1);
+        let applicable: Vec<ReplacementId> = if floating {
+            // A floating floor (Angel's Grace) has no host to ask on its own.
             discover_replacements_for_batch(state, &probe, replacement_registry(), None, &[], None)
-        })
-        .filter_map(|rid| Some((rid, life_floor_minimum(state, rid)?)))
-        .collect()
+        } else {
+            let scan = EntryScan::new(state, &probe, None);
+            hosted
+                .iter()
+                .copied()
+                .filter(|&rid| {
+                    object_replacement_candidate_applies_on_entry_board(
+                        state,
+                        &probe,
+                        replacement_registry(),
+                        rid,
+                        &scan,
+                        &[],
+                        None,
+                    )
+                })
+                .collect()
+        };
+        floors.extend(
+            applicable
+                .into_iter()
+                .filter_map(|rid| Some((rid, life_floor_minimum(state, rid)?))),
+        );
+    }
+    floors
 }
 
-/// Whether any object or floating effect carries a life floor at all, before
-/// asking which player and damage it covers.
-fn any_life_floor_exists(state: &GameState) -> bool {
-    let is_floor = |definition: &ReplacementDefinition| {
-        matches!(
-            definition.damage_modification,
-            Some(DamageModification::LifeFloor { .. })
-        )
-    };
-    state.pending_damage_replacements.iter().any(is_floor)
-        || crate::game::functioning_abilities::active_replacements(state)
-            .any(|(_, _, definition)| is_floor(definition))
+fn is_life_floor(definition: &ReplacementDefinition) -> bool {
+    matches!(
+        definition.damage_modification,
+        Some(DamageModification::LifeFloor { .. })
+    )
+}
+
+/// The life floors objects carry in a zone where they function. Read from the
+/// pipeline's replacement index, which already holds every damage replacement.
+fn functioning_life_floors(state: &GameState) -> Vec<ReplacementId> {
+    use crate::game::functioning_abilities::{active_replacements, replacement_functions_in_zone};
+    let index = &state.replacement_index;
+    if index.pipeline_active && index.initialized && !index.dirty {
+        index
+            .by_event
+            .get(&ReplacementEvent::DamageDone)
+            .into_iter()
+            .flat_map(|bucket| bucket.iter().map(|entry| entry.id))
+            .filter(|&rid| {
+                state.objects.get(&rid.source).is_some_and(|host| {
+                    host.replacement_definitions
+                        .get_by_rid(rid)
+                        .is_some_and(|definition| {
+                            is_life_floor(definition)
+                                && replacement_functions_in_zone(host, definition)
+                        })
+                })
+            })
+            .collect()
+    } else {
+        active_replacements(state)
+            .filter(|(_, host, definition)| {
+                is_life_floor(definition) && replacement_functions_in_zone(host, definition)
+            })
+            .map(|(index, host, _)| ReplacementId {
+                source: host.id,
+                index: index as u64,
+            })
+            .collect()
+    }
+}
+
+/// Whether a life floor that could function is anywhere in the game.
+pub(crate) fn any_life_floor_exists(state: &GameState) -> bool {
+    state.pending_damage_replacements.iter().any(is_life_floor)
+        || !functioning_life_floors(state).is_empty()
 }
 
 /// Whether a life floor has been applied to the event carrying `applied`.
@@ -16003,15 +16071,82 @@ pub(crate) fn has_life_floor(state: &GameState, player_id: PlayerId, source_id: 
     !life_floors(state, player_id, source_id, 1).is_empty()
 }
 
-/// A floor applies to a loss that would take the total below its minimum, and
-/// not to a player already below it.
-fn life_floor_applies(life: i32, amount: u32, minimum: i32) -> bool {
-    minimum <= life && i64::from(life) - i64::from(amount) < i64::from(minimum)
+/// CR 810.9a: whether a change to `other`'s life changes `player`'s total.
+pub(crate) fn shares_life_total(state: &GameState, player: PlayerId, other: PlayerId) -> bool {
+    player == other
+        || (crate::game::topology::has_shared_life(state, player)
+            && crate::game::players::teammates(state, player).contains(&other))
 }
 
-/// The loss a floor leaves of `amount` at life total `life`.
-fn floored_loss(life: i32, amount: u32, minimum: i32) -> u32 {
-    amount.min(u32::try_from(life.saturating_sub(minimum)).unwrap_or(0))
+/// Every player's total as a damage event begins, kept while a floor exists so
+/// the event's later losses are judged against it.
+pub(crate) fn damage_event_start_life(state: &GameState) -> Vec<(PlayerId, i32)> {
+    if !any_life_floor_exists(state) {
+        return Vec::new();
+    }
+    state
+        .players
+        .iter()
+        .map(|player| {
+            let total = crate::game::players::team_life_total(state, player.id);
+            (player.id, total)
+        })
+        .collect()
+}
+
+/// CR 120.4c + CR 120.4d: what one damage event holds for `player_id`'s total:
+/// where it started, and the gains chosen for it but not yet made.
+pub(crate) fn damage_event_life(
+    state: &GameState,
+    player_id: PlayerId,
+    start_life: &[(PlayerId, i32)],
+    held: &[PendingLifelinkGain],
+) -> Option<DamageEventLife> {
+    let &(_, start) = start_life.iter().find(|(id, _)| *id == player_id)?;
+    let pending_gain = held
+        .iter()
+        .filter(|gain| shares_life_total(state, player_id, gain.controller))
+        .fold(0u32, |sum, gain| sum.saturating_add(gain.amount));
+    Some(DamageEventLife {
+        start,
+        pending_gain,
+    })
+}
+
+/// CR 120.4c + CR 120.4d: the totals a life floor reads for one loss: the one
+/// the damage event began with, and the one the event's gains leave for this
+/// loss to come out of.
+#[derive(Clone, Copy)]
+struct FloorTotals {
+    start: i32,
+    held: i32,
+}
+
+impl FloorTotals {
+    fn read(state: &GameState, player_id: PlayerId, event: Option<DamageEventLife>) -> Self {
+        let current = crate::game::players::team_life_total(state, player_id);
+        match event {
+            Some(event) => Self {
+                start: event.start,
+                held: current.saturating_add_unsigned(event.pending_gain),
+            },
+            None => Self {
+                start: current,
+                held: current,
+            },
+        }
+    }
+
+    /// A floor applies to a loss that would take the total below its minimum,
+    /// and not to a player who was already below it.
+    fn floor_applies(self, amount: u32, minimum: i32) -> bool {
+        minimum <= self.start && i64::from(self.held) - i64::from(amount) < i64::from(minimum)
+    }
+
+    /// The loss a floor leaves of `amount`.
+    fn floored_loss(self, amount: u32, minimum: i32) -> u32 {
+        amount.min(u32::try_from(self.held.saturating_sub(minimum)).unwrap_or(0))
+    }
 }
 
 /// The life `amount` damage from `source_id` would cost `player_id` once life
@@ -16022,15 +16157,16 @@ pub(crate) fn damage_life_loss_after_floor(
     player_id: PlayerId,
     source_id: ObjectId,
     amount: u32,
+    damage_event: Option<DamageEventLife>,
 ) -> u32 {
     if amount == 0 {
         return 0;
     }
-    let life = crate::game::players::team_life_total(state, player_id);
+    let totals = FloorTotals::read(state, player_id, damage_event);
     let floors: Vec<i32> = life_floors(state, player_id, source_id, amount)
         .into_iter()
         .map(|(_, minimum)| minimum)
-        .filter(|&minimum| life_floor_applies(life, amount, minimum))
+        .filter(|&minimum| totals.floor_applies(amount, minimum))
         .collect();
     // Ask for the greatest only when a floor applies: the ask is recorded, and
     // most damage meets none.
@@ -16038,7 +16174,7 @@ pub(crate) fn damage_life_loss_after_floor(
         return amount;
     }
     crate::game::extremum::greatest(floors)
-        .map_or(amount, |minimum| floored_loss(life, amount, minimum))
+        .map_or(amount, |minimum| totals.floored_loss(amount, minimum))
 }
 
 fn discover_replacements_for_batch(
@@ -17283,6 +17419,8 @@ pub struct ReplacementWork {
     pub destruction_index_builds: u64,
     pub destruction_index_lookups: u64,
     pub pause_probes: u64,
+    /// Life-floor applicability checks, one per player sharing the total.
+    pub life_floor_checks: u64,
 }
 
 thread_local! {
@@ -29813,6 +29951,7 @@ mod tests {
                     amount: 1,
                     applied: HashSet::new(),
                     damage_source: Default::default(),
+                    damage_event: None,
                 },
                 vec![
                     ReplacementEvent::LoseLife,
@@ -31896,6 +32035,7 @@ mod tests {
             amount,
             applied: HashSet::new(),
             damage_source: Default::default(),
+            damage_event: None,
         }
     }
 
@@ -39692,16 +39832,16 @@ mod tests {
             !find_applicable_replacements(&state, &hit(10), replacement_registry()).contains(&rid)
         );
         assert_eq!(
-            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 10),
+            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 10, None),
             4
         );
         assert_eq!(
-            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 2),
+            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 2, None),
             2
         );
         state.players[0].life = 0;
         assert_eq!(
-            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 3),
+            damage_life_loss_after_floor(&state, PlayerId(0), ObjectId(50), 3, None),
             3
         );
     }
@@ -43417,6 +43557,7 @@ mod tests {
             amount: 3,
             applied: HashSet::new(),
             damage_source: Default::default(),
+            damage_event: None,
         };
         let mut events = Vec::new();
         let result = replace_event(&mut state, proposed, &mut events);
@@ -43485,6 +43626,7 @@ mod tests {
                         amount: 3,
                         applied: HashSet::new(),
                         damage_source: Default::default(),
+                        damage_event: None,
                     },
                     &mut events,
                 );
@@ -43521,6 +43663,7 @@ mod tests {
                 amount: 3,
                 applied: HashSet::new(),
                 damage_source: Default::default(),
+                damage_event: None,
             },
             &mut events,
         );
@@ -43552,6 +43695,7 @@ mod tests {
                 amount: 3,
                 applied: HashSet::new(),
                 damage_source: Default::default(),
+                damage_event: None,
             },
             &mut events,
         );
@@ -43596,6 +43740,7 @@ mod tests {
             amount: 3,
             applied: HashSet::new(),
             damage_source: Default::default(),
+            damage_event: None,
         };
         let mut events = Vec::new();
         let result = replace_event(&mut state, proposed, &mut events);

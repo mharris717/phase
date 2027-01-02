@@ -23,7 +23,7 @@ use crate::game::triggers;
 use crate::game::turns;
 use crate::types::ability::{
     DamageAssignmentBasis, DamageBatchOrigin, DamageBatchSplit, DamageContextSnapshot, Effect,
-    ShieldKind, TargetFilter, TargetRef,
+    EffectKind, ShieldKind, TargetFilter, TargetRef,
 };
 use crate::types::counter::CounterType;
 use crate::types::display_only::DisplayOnly;
@@ -3157,6 +3157,7 @@ fn run_phase_c_legs(
     state: &mut GameState,
     legs: &mut [PendingCombatLeg],
     accums: &mut PhaseCAccumulators,
+    event_start_life: &[(PlayerId, i32)],
     attribution: DamageAttribution,
     events: &mut Vec<GameEvent>,
 ) -> PhaseCRunOutcome {
@@ -3183,7 +3184,6 @@ fn run_phase_c_legs(
             }
         }
         let leg = &legs[index];
-        settle_floored_gains(state, leg, &mut accums.staged_gains, events);
         let dealer = dealers.get(index);
         let before = state.resolution_stack.last_post_replacement_frame_id();
         let actual_amount = match leg.survivor.as_ref() {
@@ -3203,7 +3203,20 @@ fn run_phase_c_legs(
                     ProposedEvent::Damage { amount, .. } => *amount,
                     _ => 0,
                 };
-                let ctx = DamageContext::from(leg.ctx);
+                let mut ctx = DamageContext::from(leg.ctx);
+                // CR 120.4c: a life floor counts the gains the batch is holding.
+                if let ProposedEvent::Damage {
+                    target: TargetRef::Player(player),
+                    ..
+                } = survivor_event
+                {
+                    ctx.damage_event = replacement::damage_event_life(
+                        state,
+                        *player,
+                        event_start_life,
+                        &accums.staged_gains,
+                    );
+                }
                 match apply_damage_after_replacement_with_dealer(
                     state,
                     &ctx,
@@ -3284,65 +3297,20 @@ fn run_phase_c_legs(
     PhaseCRunOutcome::Complete
 }
 
-/// CR 120.4c + CR 120.4d: the gains and losses of one damage batch are one
-/// result, so what a life floor sees is their net. A floored player's staged
-/// gains therefore land before the loss the floor judges.
-fn settle_floored_gains(
-    state: &mut GameState,
-    leg: &PendingCombatLeg,
-    staged_gains: &mut Vec<PendingLifelinkGain>,
-    events: &mut Vec<GameEvent>,
-) {
-    let Some(ProposedEvent::Damage {
-        source_id,
-        target: TargetRef::Player(player),
-        ..
-    }) = &leg.survivor
-    else {
-        return;
-    };
-    let player = *player;
-    if staged_gains.is_empty() || !replacement::has_life_floor(state, player, *source_id) {
-        return;
-    }
-    staged_gains.retain(|gain| {
-        let shared = shares_life_total(state, player, gain.controller);
-        if shared {
-            crate::game::effects::life::apply_life_gain_after_replacement(
-                state,
-                ProposedEvent::LifeGain {
-                    player_id: gain.controller,
-                    amount: gain.amount,
-                    applied: Default::default(),
-                    damage_source: gain.damage_source,
-                },
-                events,
-            );
-        }
-        !shared
-    });
-}
-
-/// CR 810.9a: whether a change to `other`'s life changes `player`'s total.
-fn shares_life_total(state: &GameState, player: PlayerId, other: PlayerId) -> bool {
-    player == other
-        || (crate::game::topology::has_shared_life(state, player)
-            && crate::game::players::teammates(state, player).contains(&other))
-}
-
 /// CR 120.4d + CR 615.5: "prevent that damage. You gain life equal to the damage
-/// prevented this way" (Awe Strike) puts a life gain in the same damage event.
-/// For a floored player that follow-up runs before the batch's losses, when the
-/// gain asks no choice of its own.
-fn fire_floored_gain_riders(
+/// prevented this way" (Awe Strike) puts a life gain in the same damage event as
+/// the batch's losses. Where a life floor guards the total, choose that gain now,
+/// like the lifelink gains, and hold it until the batch's gains are made.
+fn stage_floored_rider_gains(
     state: &mut GameState,
     legs: &[PendingCombatLeg],
     prevention_tally: &mut Vec<PreventedDamageEntry>,
     damage_batch_id: Option<u32>,
+    held: &mut Vec<PendingLifelinkGain>,
     events: &mut Vec<GameEvent>,
-) {
+) -> Result<(), GainStagePause> {
     if prevention_tally.is_empty() {
-        return;
+        return Ok(());
     }
     let floored: Vec<PlayerId> = legs
         .iter()
@@ -3356,7 +3324,7 @@ fn fire_floored_gain_riders(
         })
         .collect();
     if floored.is_empty() {
-        return;
+        return Ok(());
     }
     let mut start = 0;
     while start < prevention_tally.len() {
@@ -3366,51 +3334,96 @@ fn fire_floored_gain_riders(
                 .iter()
                 .take_while(|entry| entry.key == key)
                 .count();
-        if rider_gains_for(state, &prevention_tally[start..end], &floored) {
-            let group: Vec<_> = prevention_tally.drain(start..end).collect();
-            // A gain that asks no choice cannot leave the drain paused.
-            fire_batch_prevention_riders(
-                state,
-                &group,
-                DamageBatchOrigin::BatchInstruction,
-                damage_batch_id,
-                events,
-            );
-        } else {
+        let Some((gain, rider_source)) =
+            floored_rider_gain(state, &prevention_tally[start..end], &floored)
+        else {
             start = end;
+            continue;
+        };
+        // The group leaves the tally before the gain can pause, so a resumed
+        // batch neither chooses it again nor runs the follow-up again.
+        let group: Vec<_> = prevention_tally.drain(start..end).collect();
+        push_prevented_events(
+            &group,
+            group[0].key.as_replacement_id().source,
+            DamageBatchOrigin::BatchInstruction,
+            damage_batch_id,
+            events,
+        );
+        events.push(GameEvent::EffectResolved {
+            kind: EffectKind::GainLife,
+            source_id: rider_source,
+            subject: None,
+        });
+        match stage_damage_lifelink_gain(state, gain, events) {
+            GainStageOutcome::Staged(staged) => held.push(staged),
+            GainStageOutcome::Suppressed | GainStageOutcome::SettledInline => {}
+            GainStageOutcome::Paused(pause) => return Err(pause),
+            GainStageOutcome::GameOver => break,
         }
     }
+    Ok(())
 }
 
-/// Whether one shield's follow-up is a plain life gain, asking no choice, for a
-/// player who shares a life total with one of `floored`.
-fn rider_gains_for(
+/// The gain one shield's follow-up makes, and that follow-up's source, when the
+/// follow-up is a life gain and nothing else, for a player who shares a life
+/// total with one of `floored`.
+fn floored_rider_gain(
     state: &GameState,
     group: &[PreventedDamageEntry],
     floored: &[PlayerId],
-) -> bool {
+) -> Option<(PendingLifelinkGain, ObjectId)> {
     if matches!(group[0].key, AppliedReplacementKey::Protection { .. }) {
-        return false;
+        return None;
     }
-    let Some(application) = batch_prevention(state, group[0].key.as_replacement_id(), group) else {
-        return false;
-    };
-    let Some(rider) = application.rider else {
-        return false;
-    };
+    let rid = group[0].key.as_replacement_id();
+    if replacement::is_shield_counter_damage_replacement(rid)
+        || group.iter().map(|entry| entry.amount).sum::<i32>() <= 0
+    {
+        return None;
+    }
+    let application = batch_prevention(state, rid, group)?;
+    let rider = application.rider?;
     let Effect::GainLife {
         player: TargetFilter::Controller,
-        ..
+        amount,
     } = &rider.effect
     else {
-        return false;
+        return None;
     };
-    let amount = u32::try_from(application.rider_amount(group)).unwrap_or(0);
-    rider.sub_ability.is_none()
-        && floored
+    let plain = rider.sub_ability.is_none()
+        && rider.condition.is_none()
+        && !rider.optional
+        && rider.player_scope.is_none()
+        && rider.repeat_for.is_none()
+        && rider.unless_pay.is_none();
+    let controller = rider.controller;
+    if !plain
+        || !crate::game::players::is_alive(state, controller)
+        || !floored
             .iter()
-            .any(|&player| shares_life_total(state, player, rider.controller))
-        && lifelink_gain_rank(state, rider.controller, amount).is_none()
+            .any(|&player| replacement::shares_life_total(state, player, controller))
+    {
+        return None;
+    }
+    let prevented = application.rider_amount(group);
+    // CR 615.5: "that much" is what this application prevented.
+    let amount = crate::game::quantity::with_captured_replacement_action(
+        crate::types::game_state::ReplacementActionScope {
+            amount: Some(prevented),
+            damage_offered: Some(prevented),
+        },
+        || crate::game::quantity::resolve_amount_with_targets(state, amount, rider),
+    );
+    if amount == 0 {
+        return None;
+    }
+    let gain = PendingLifelinkGain {
+        controller,
+        amount,
+        damage_source: DamageResultSource::default(),
+    };
+    Some((gain, rider.source_id))
 }
 
 /// CR 510.2: the per-player aggregate, built in exactly the order it has
@@ -3509,10 +3522,30 @@ fn complete_combat_phase_c_remnant(
         source_incarnations,
         staged_gains,
     };
+    if let Err(pause) = stage_floored_rider_gains(
+        state,
+        &remaining,
+        &mut record.prevention_tally,
+        *record.damage_batch_id.get(),
+        &mut accums.staged_gains,
+        &mut record.batch_events,
+    ) {
+        return RemnantOutcome::Repaused {
+            remnant: PendingCombatPhaseCRemnant {
+                remaining,
+                lifelink_by_source: accums.lifelink_by_source,
+                combat_damage_to_players: accums.combat_damage_to_players,
+                source_incarnations: accums.source_incarnations,
+                staged_gains: accums.staged_gains,
+            },
+            on_gain: pause == GainStagePause::ReplacementChoice,
+        };
+    }
     match run_phase_c_legs(
         state,
         &mut remaining,
         &mut accums,
+        &record.event_start_life,
         DamageAttribution::Unnamed,
         &mut record.batch_events,
     ) {
@@ -3701,6 +3734,7 @@ pub(super) fn apply_combat_damage(
         awaiting_staged_gain: false,
         batch_events: events,
         damage_to_players: Vec::new(),
+        event_start_life: replacement::damage_event_start_life(state),
         prevention_tally: Vec::new(),
         unpreventable_damage_riders: Vec::new(),
         sub_step,
@@ -3982,35 +4016,41 @@ fn apply_combat_damage_survivors(
     // in APNAP order. Sorted once here; the remnant keeps the ordered tail, so
     // a resume continues in the same order.
     order_phase_c_legs_by_apnap(state, &mut legs);
-    fire_floored_gain_riders(
-        state,
-        &legs,
-        &mut prevention_tally,
-        *record.damage_batch_id.get(),
-        &mut record.batch_events,
-    );
     let mut accums = PhaseCAccumulators {
         lifelink_by_source: Vec::new(),
         combat_damage_to_players: Vec::new(),
         source_incarnations: Vec::new(),
         staged_gains: Vec::new(),
     };
-    let park = match run_phase_c_legs(
+    let riders = stage_floored_rider_gains(
         state,
-        &mut legs,
-        &mut accums,
-        attribution,
+        &legs,
+        &mut prevention_tally,
+        *record.damage_batch_id.get(),
+        &mut accums.staged_gains,
         &mut record.batch_events,
-    ) {
-        PhaseCRunOutcome::Complete => None,
-        PhaseCRunOutcome::PausedOnReplacement { index } => Some((index + 1, false)),
-        // CR 120.3d + CR 616.1: a `-1/-1` counter placement paused — park
-        // exactly like the loss pause (the paused leg's post-counter work
-        // rides its combat-flagged counter stash).
-        PhaseCRunOutcome::PausedOnCounter { index } => Some((index + 1, false)),
-        PhaseCRunOutcome::PausedOnGain { index, pause } => {
-            Some((index, pause == GainStagePause::ReplacementChoice))
-        }
+    );
+    let park = match riders {
+        // Nothing has been applied, so every leg is parked behind the choice.
+        Err(pause) => Some((0, pause == GainStagePause::ReplacementChoice)),
+        Ok(()) => match run_phase_c_legs(
+            state,
+            &mut legs,
+            &mut accums,
+            &record.event_start_life,
+            attribution,
+            &mut record.batch_events,
+        ) {
+            PhaseCRunOutcome::Complete => None,
+            PhaseCRunOutcome::PausedOnReplacement { index } => Some((index + 1, false)),
+            // CR 120.3d + CR 616.1: a `-1/-1` counter placement paused — park
+            // exactly like the loss pause (the paused leg's post-counter work
+            // rides its combat-flagged counter stash).
+            PhaseCRunOutcome::PausedOnCounter { index } => Some((index + 1, false)),
+            PhaseCRunOutcome::PausedOnGain { index, pause } => {
+                Some((index, pause == GainStagePause::ReplacementChoice))
+            }
+        },
     };
     if let Some((park_from, on_gain)) = park {
         // CR 510.2 + CR 616.1: a leg's result (or a gain staged ahead of a
@@ -4874,6 +4914,7 @@ mod tests {
             awaiting_staged_gain: awaiting,
             batch_events: Vec::new(),
             damage_to_players: Vec::new(),
+            event_start_life: Vec::new(),
             prevention_tally: Vec::new(),
             sub_step: CombatDamageSubStep::Regular,
             replacement: None,
@@ -5338,6 +5379,7 @@ mod tests {
             &mut state,
             &mut legs,
             &mut accums,
+            &[],
             DamageAttribution::Unnamed,
             &mut events,
         );
@@ -5359,6 +5401,7 @@ mod tests {
             &mut state,
             &mut legs,
             &mut accums,
+            &[],
             DamageAttribution::Unnamed,
             &mut events,
         );

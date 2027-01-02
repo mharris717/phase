@@ -13509,6 +13509,7 @@ mod tests {
                     replacement: None,
                     unpreventable_damage_riders: Vec::new(),
                     phase_c_remnant: None,
+                    event_start_life: Vec::new(),
                 }));
             assert!(
                 !priority_checkpoint_is_settled(&state),

@@ -2063,6 +2063,7 @@ mod tests {
             replacement: None,
             unpreventable_damage_riders: Vec::new(),
             phase_c_remnant: None,
+            event_start_life: Vec::new(),
         }));
         let wf = combat_state.waiting_for.clone();
         run_post_action_pipeline(&mut combat_state, &mut combat_events, &wf, true, false)

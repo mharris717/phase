@@ -17848,6 +17848,7 @@ mod tests {
                 replacement: None,
                 unpreventable_damage_riders: Vec::new(),
                 phase_c_remnant: None,
+                event_start_life: Vec::new(),
             }));
 
         let authoritative = serde_json::to_string(&state.pending_combat_lifelink)

@@ -50,7 +50,9 @@ use crate::types::game_state::{
 use crate::types::identifiers::{DamageDeliveryOwnerId, ObjectId, ObjectIncarnationRef};
 use crate::types::keywords::{Keyword, KeywordKind, MatchedProtectionQuality};
 use crate::types::player::{PlayerCounterKind, PlayerId};
-use crate::types::proposed_event::{CounterCause, CounterPlacement, ProposedEvent};
+use crate::types::proposed_event::{
+    CounterCause, CounterPlacement, DamageEventLife, ProposedEvent,
+};
 use crate::types::resolution::ChildStackDepth;
 use crate::types::resolved_commands::ResolvedObjectStatus;
 use crate::types::statics::{DamageResultKeyword, StaticMode, StaticModeKind};
@@ -90,6 +92,9 @@ pub(crate) struct DamageContext {
     pub(crate) source_name: Option<String>,
     /// Recipient retained when a split batch deals its damage before processing results.
     committed_recipient: Option<CommittedDamageRecipient>,
+    /// CR 120.4c: what the rest of this damage event holds for the damaged
+    /// player's total, set by a batch that keeps gains back.
+    pub(crate) damage_event: Option<DamageEventLife>,
 }
 
 /// A player-recipient filter's outcome; `NoReferent` must not fall through to the
@@ -490,6 +495,7 @@ impl DamageContext {
             lifelink_bonus: 0,
             source_name: Some(obj.name.clone()),
             committed_recipient: None,
+            damage_event: None,
         })
     }
 
@@ -512,6 +518,7 @@ impl DamageContext {
             lifelink_bonus: 0,
             source_name: None,
             committed_recipient: None,
+            damage_event: None,
         }
     }
 }
@@ -535,6 +542,7 @@ impl From<DamageContextSnapshot> for DamageContext {
             lifelink_bonus: snapshot.lifelink_bonus,
             source_name: None,
             committed_recipient: None,
+            damage_event: None,
         }
     }
 }
@@ -1306,12 +1314,16 @@ fn apply_damage_after_replacement_with_redirect(
                 }
             } else {
                 // CR 120.3a: Damage to a player causes life loss.
+                let damage_event = ctx
+                    .damage_event
+                    .or_else(|| lifelink_damage_event(state, ctx, *player_id, actual_amount));
                 if super::life::apply_attributed_damage_life_loss(
                     state,
                     *player_id,
                     ctx.source_id,
                     dealer,
                     actual_amount,
+                    damage_event,
                     events,
                 )
                 .is_err()
@@ -2772,6 +2784,31 @@ pub(crate) fn recover_legacy_dealt_damage_kinds(
     Ok(changed)
 }
 
+/// CR 120.4c + CR 702.15b: a hit whose source has lifelink gains that life in
+/// the same damage event, so a floor on the damaged total counts the gain though
+/// it is made after the loss.
+fn lifelink_damage_event(
+    state: &GameState,
+    ctx: &DamageContext,
+    player_id: PlayerId,
+    amount: u32,
+) -> Option<DamageEventLife> {
+    if !ctx.has_lifelink
+        || !replacement::shares_life_total(state, player_id, ctx.controller)
+        || !replacement::has_life_floor(state, player_id, ctx.source_id)
+    {
+        return None;
+    }
+    Some(DamageEventLife {
+        start: crate::game::players::team_life_total(state, player_id),
+        pending_gain: super::life::lifelink_gain_preview(
+            state,
+            ctx.controller,
+            amount.saturating_add(ctx.lifelink_bonus),
+        ),
+    })
+}
+
 /// CR 702.15b / CR 120.3f: gain the lifelink life for one damage leg, naming
 /// `source_id`, the source that dealt the damage. Returns whether the gain
 /// parked on co-applicable life-gain replacements (the prompt is already in
@@ -4169,6 +4206,24 @@ fn run_damage_batch_phases(
                 continue;
             }
         }
+        // CR 120.4c: a life floor counts the gains this batch is holding.
+        let mut ctx = ctx.clone();
+        if let (
+            Some(results),
+            ProposedEvent::Damage {
+                target: TargetRef::Player(player),
+                ..
+            },
+        ) = (&lifelink, event)
+        {
+            ctx.damage_event = replacement::damage_event_life(
+                state,
+                *player,
+                &results.start_life,
+                &results.staged,
+            );
+        }
+        let ctx = &ctx;
         let before = state.resolution_stack.last_post_replacement_frame_id();
         let dealer = dealers.get(index);
         let delivered = if lifelink.is_some() {
@@ -4456,6 +4511,7 @@ fn commit_split_damage(
     });
     SplitLifelinkResults {
         remaining,
+        start_life: replacement::damage_event_start_life(state),
         ..SplitLifelinkResults::default()
     }
 }
@@ -8595,6 +8651,7 @@ impl<'a> DivisionDamage<'a> {
                         *player,
                         source.source_id,
                         delivered,
+                        lifelink_damage_event(state, source, *player, delivered),
                     );
                     // CR 704.5a + CR 704.6a + CR 101.2: compare this hit to
                     // the applicable life total and honor effects that keep the

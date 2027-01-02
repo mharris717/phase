@@ -738,6 +738,16 @@ impl From<Option<PlayerId>> for EntryOwnershipActor {
     }
 }
 
+/// CR 120.4c + CR 120.4d: the gains and losses of one damage event are a single
+/// result, so a life floor judges a loss against the whole event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DamageEventLife {
+    /// The total the player had when the damage event began.
+    pub start: i32,
+    /// Life the event gives that total and has not added yet.
+    pub pending_gain: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProposedEvent {
     ZoneChange {
@@ -1062,6 +1072,10 @@ pub enum ProposedEvent {
         /// CR 616.1 choice still names its source when it settles.
         #[serde(default, skip_serializing_if = "DamageResultSource::is_unreported")]
         damage_source: DamageResultSource,
+        /// CR 120.4c: what the rest of the damage event holds for this total.
+        /// `None` when the loss is all there is, so the current total says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        damage_event: Option<DamageEventLife>,
     },
     AddCounter {
         /// CR 122.1 + CR 107.14: Counter placement may affect an object or a

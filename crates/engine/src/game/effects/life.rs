@@ -17,7 +17,7 @@ use crate::types::game_state::{
 };
 use crate::types::identifiers::ObjectId;
 use crate::types::player::PlayerId;
-use crate::types::proposed_event::ProposedEvent;
+use crate::types::proposed_event::{DamageEventLife, ProposedEvent};
 use crate::types::resolved_commands::{ResolvedPlayerEdit, ResolvedPlayerEditReplayInvariantError};
 
 /// Why a replacement-routed life change could not complete synchronously.
@@ -284,6 +284,37 @@ pub(crate) fn life_gain_may_prompt(state: &GameState, player_id: PlayerId, amoun
         || causes.contains(replacement::ReplacementPromptCause::LifeGainSubstituteMayPrompt)
 }
 
+/// CR 120.4c: the life a lifelink gain of `amount` will add, for a life floor
+/// judging a loss of the same damage event before the gain is made. A gain whose
+/// replacements ask a choice is counted at `amount`.
+pub(crate) fn lifelink_gain_preview(state: &GameState, controller: PlayerId, amount: u32) -> u32 {
+    let Some(event) = proposed_life_gain(state, controller, amount, DamageResultSource::default())
+    else {
+        return 0;
+    };
+    let registry = replacement::replacement_registry();
+    if replacement::find_applicable_replacements(state, &event, registry).is_empty() {
+        return amount;
+    }
+    // A replacement touches it: run the gain on a copy to see what is left.
+    let mut preview = state.clone();
+    match stage_life_gain(
+        &mut preview,
+        controller,
+        amount,
+        DamageResultSource::default(),
+        &mut Vec::new(),
+    ) {
+        Ok(StagedLifeGain::Final(ProposedEvent::LifeGain {
+            player_id, amount, ..
+        })) if replacement::shares_life_total(state, player_id, controller) => amount,
+        // Replaced by something else, so the total gets nothing.
+        Ok(_) => 0,
+        // Its player still has to order the replacements.
+        Err(_) => amount,
+    }
+}
+
 /// CR 616.1: can the life-loss event itself open a replacement choice?
 /// CR 119.8: a player who can't lose life never reaches the pipeline.
 pub(crate) fn life_loss_may_prompt(
@@ -322,6 +353,7 @@ pub(crate) fn proposed_life_loss(
         amount,
         applied: HashSet::new(),
         damage_source: Default::default(),
+        damage_event: None,
     })
 }
 
@@ -1181,7 +1213,7 @@ pub fn apply_damage_life_loss(
     amount: u32,
     events: &mut Vec<GameEvent>,
 ) -> Result<u32, ReplacementDeferred> {
-    apply_attributed_damage_life_loss(state, player_id, source_id, None, amount, events)
+    apply_attributed_damage_life_loss(state, player_id, source_id, None, amount, None, events)
 }
 
 /// [`apply_damage_life_loss`] for a hit that may name its card as the final blow.
@@ -1191,11 +1223,18 @@ pub(in crate::game) fn apply_attributed_damage_life_loss(
     source_id: ObjectId,
     dealer: Option<DamageNoteDealer<'_>>,
     amount: u32,
+    damage_event: Option<DamageEventLife>,
     events: &mut Vec<GameEvent>,
 ) -> Result<u32, ReplacementDeferred> {
-    let Some(proposed) = proposed_damage_life_loss(state, player_id, source_id, amount) else {
+    let Some(mut proposed) = proposed_damage_life_loss(state, player_id, source_id, amount) else {
         return Ok(0);
     };
+    if let ProposedEvent::LifeLoss {
+        damage_event: view, ..
+    } = &mut proposed
+    {
+        *view = damage_event;
+    }
     ordinary_life_outcome(apply_life_change_core(
         state,
         proposed,
@@ -1246,6 +1285,7 @@ fn settle_life_loss_naming(
         amount: loss_amount,
         damage_source,
         applied,
+        ..
     } = event
     else {
         debug_assert!(
@@ -4111,6 +4151,7 @@ mod tests {
                 amount: 3,
                 applied: HashSet::new(),
                 damage_source: Default::default(),
+                damage_event: None,
             };
             let mut events = Vec::new();
 
