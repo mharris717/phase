@@ -1676,16 +1676,19 @@ fn poison_of(state: &GameState, seat: PlayerId) -> u32 {
 
 /// CR 810.10 + CR 608.2c + CR 109.5 + CR 614.1: each head gets Prologue's counter and the caster
 /// is the one putting it, so the caster's own Vorinclex doubles both, and an opposing head's
-/// Vorinclex halves both to zero, its own included.
+/// Vorinclex halves both to zero, its own included. A team at 11 is lethal only through the
+/// doubled counters.
 #[test]
 fn each_opponent_poison_reads_the_caster_as_actor() {
     let at_13 = [(PlayerId(2), 6), (PlayerId(3), 7)];
-    for (owner, expected) in [
-        (None, (7, 8)),
-        (Some(AI), (8, 9)),
-        (Some(PlayerId(2)), (6, 7)),
+    let at_11 = [(PlayerId(2), 5), (PlayerId(3), 6)];
+    for (start, owner, expected) in [
+        (at_13, None, (7, 8)),
+        (at_13, Some(AI), (8, 9)),
+        (at_13, Some(PlayerId(2)), (6, 7)),
+        (at_11, Some(AI), (7, 8)),
     ] {
-        let (mut runner, ids) = board(FormatConfig::two_headed_giant(), 4, &at_13, |s| {
+        let (mut runner, ids) = board(FormatConfig::two_headed_giant(), 4, &start, |s| {
             let prologue = prologue_to_phyresis(s);
             s.add_basic_land(AI, ManaColor::Blue);
             s.add_basic_land(AI, ManaColor::Blue);
@@ -1701,7 +1704,7 @@ fn each_opponent_poison_reads_the_caster_as_actor() {
             poison_of(runner.state(), PlayerId(3)),
         );
         assert_eq!(heads, expected, "Vorinclex: {owner:?}");
-        let added = (heads.0 + heads.1 - 13) as i32;
+        let added = (heads.0 + heads.1 - start[0].1 - start[1].1) as i32;
         if added == 0 {
             assert_eq!(reason.kind, "poison_clock_no_poison_loss");
             assert_eq!(delta, 0.0);

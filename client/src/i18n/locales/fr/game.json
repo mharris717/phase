@@ -3125,7 +3125,7 @@
   },
   "proliferate": {
     "proliferateTitle": "Prolifération",
-    "proliferateSubtitle": "Choisissez n'importe quel nombre de permanents et de joueurs ayant des marqueurs. Chaque cible choisie reçoit un marqueur de plus de chaque sorte déjà présente. Les coéquipiers qui partagent des marqueurs poison n'en reçoivent qu'un seul : il va à celui que vous avez sélectionné en premier.",
+    "proliferateSubtitle": "Choisissez n'importe quel nombre de permanents et de joueurs ayant des marqueurs. Chaque cible choisie reçoit un marqueur de plus de chaque sorte déjà présente. Les coéquipiers qui partagent des marqueurs poison n'en reçoivent qu'un seul à eux deux. Il va à celui sélectionné en premier. Tous sont sélectionnés au départ dans l'ordre affiché : pour le donner à l'autre coéquipier, désélectionnez puis resélectionnez celui affiché en premier.",
     "timeTravelTitle": "Voyage temporel",
     "timeTravelRemoveSubtitle": "Choisissez n'importe quel nombre d'objets éligibles auxquels retirer un marqueur temps.",
     "timeTravelAddSubtitle": "Choisissez n'importe quel nombre d'objets éligibles restants auxquels ajouter un marqueur temps.",

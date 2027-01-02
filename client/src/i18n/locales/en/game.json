@@ -3169,7 +3169,7 @@
   },
   "proliferate": {
     "proliferateTitle": "Proliferate",
-    "proliferateSubtitle": "Choose any number of permanents and players with counters. Each chosen target gets one more counter of each kind already there. Teammates who share poison counters get only one: it goes to the one you selected first.",
+    "proliferateSubtitle": "Choose any number of permanents and players with counters. Each chosen target gets one more counter of each kind already there. Teammates who share poison counters get only one between them. It goes to the one selected first. Everyone starts selected in the order listed, so to give it to the other teammate, deselect and reselect the one listed first.",
     "timeTravelTitle": "Time Travel",
     "timeTravelRemoveSubtitle": "Choose any number of eligible objects to remove a time counter from.",
     "timeTravelAddSubtitle": "Choose any number of remaining eligible objects to add a time counter to.",

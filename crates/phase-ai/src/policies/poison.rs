@@ -62,6 +62,7 @@ use engine::types::actions::GameAction;
 use engine::types::game_state::{CastPaymentMode, GameState, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::player::{PlayerCounterKind, PlayerId};
+use engine::types::proposed_event::CounterCause;
 
 use crate::ability_chain::{collect_scoped_nodes, AbilityScope};
 use crate::features::poison::{
@@ -479,15 +480,15 @@ pub(crate) fn previewed_poison(
     actor: PlayerId,
     recipient: PlayerId,
     count: u32,
+    cause: CounterCause,
 ) -> Option<u32> {
-    // CR 614.16: the sole caller projects a Ward cost payment — fail closed.
     match preview_player_counter_addition(
         state,
         actor,
         recipient,
         PlayerCounterKind::Poison,
         count,
-        engine::types::proposed_event::CounterCause::Other,
+        cause,
     ) {
         PlayerCounterAdditionPreview::Applied { count }
         | PlayerCounterAdditionPreview::Transformed { count } => Some(count),
@@ -661,12 +662,23 @@ impl TacticalPolicy for PoisonClockPolicy {
                         seat_pools(ctx.state, ctx.ai_player, estimate, |_| true)
                     }
                     // CR 810.10: each opponent gets its counter individually; teammates' counters share one pool.
+                    // CR 614.1: the AI puts each one, so its own replacements can raise it (Vorinclex).
+                    // A lowered count is left to `confirm_lethal`.
                     PoisonRecipients::EachOpponent => clock_pools(
                         ctx.state,
                         ctx.ai_player,
                         players::opponents(ctx.state, ctx.ai_player)
                             .into_iter()
-                            .map(|seat| (seat, estimate)),
+                            .map(|seat| {
+                                let raised = previewed_poison(
+                                    ctx.state,
+                                    ctx.ai_player,
+                                    seat,
+                                    estimate,
+                                    CounterCause::ResolvingEffect,
+                                );
+                                (seat, raised.map_or(estimate, |count| count.max(estimate)))
+                            }),
                     ),
                 };
                 let deliver = |seat| {

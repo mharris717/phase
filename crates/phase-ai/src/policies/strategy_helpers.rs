@@ -980,7 +980,14 @@ fn total_poison_from_ward_cost(ctx: &PolicyContext<'_>, ward: &WardCost) -> Opti
             // This does not mean the Ward cost is payable: `can_pay_ward_cost` separately
             // rejects Prevented, ChoiceRequired, and Unsupported previews because the
             // engine cannot successfully complete or safely project that payment.
-            super::poison::previewed_poison(ctx.state, ctx.ai_player, ctx.ai_player, *count)
+            // CR 614.16: a Ward cost payment is not an effect — fail closed.
+            super::poison::previewed_poison(
+                ctx.state,
+                ctx.ai_player,
+                ctx.ai_player,
+                *count,
+                engine::types::proposed_event::CounterCause::Other,
+            )
         }
         WardCost::Compound(costs) => costs.iter().try_fold(0u32, |total, cost| {
             Some(total.saturating_add(total_poison_from_ward_cost(ctx, cost)?))
