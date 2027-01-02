@@ -37,6 +37,12 @@
 //!   > crates/engine/tests/integration/fixtures/ureni_turn10_raw_resolution_stack.json.gz
 //! ```
 //!
+//! Each `OpponentLandColors` mana clause must also be rewritten to
+//! `AnyProduceableBy`, since the decoder no longer accepts the old tag (the
+//! removed `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim in
+//! `docs/LEGACY-COMPAT.md`); that rewrite was applied in place after the byte
+//! count above was recorded.
+//!
 //! # Why the unmodified capture is still refused, and what that is NOT evidence of
 //!
 //! This capture is a CLIENT DEBUG EXPORT, so it crossed the WASM boundary

@@ -44,6 +44,12 @@
 //!   | jq -c '{gameState}' | gzip -9 -n > crates/engine/tests/fixtures/codie_turn14.json.gz
 //! ```
 //!
+//! Each `OpponentLandColors` mana clause must also be rewritten to
+//! `AnyProduceableBy`, since the decoder no longer accepts the old tag (the
+//! removed `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim in
+//! `docs/LEGACY-COMPAT.md`); that rewrite was applied in place after the digest
+//! above was recorded.
+//!
 //! The raw 13 MB member is deliberately NOT tracked; only the 476 KB
 //! `.json.gz` is.
 

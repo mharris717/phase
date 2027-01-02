@@ -62,7 +62,9 @@
 //! (`"type":"SpellsCastThisTurn"` → `"type":"SpellsCast"`), which the decoder
 //! no longer accepts (the removed `LEGACY_SPELLS_CAST_LAST_TURN_2026Q4` shim in
 //! `docs/LEGACY-COMPAT.md`); that rename was applied in place after the digests
-//! above were recorded.
+//! above were recorded. So was the rewrite of the turn-10 dump's
+//! `OpponentLandColors` mana clauses to `AnyProduceableBy` (the removed
+//! `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim).
 
 use engine::types::game_state::{GameState, PersistedGameState, WaitingFor};
 

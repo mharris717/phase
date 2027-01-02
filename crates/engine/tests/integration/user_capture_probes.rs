@@ -17,7 +17,10 @@
 //! green engine. `dina_noff_turn5_loader.rs` is the worked example of this two-step form. Then
 //! the retired `combat_phases_started_this_turn` / `end_steps_started_this_turn` keys must be
 //! rewritten to `steps_started_this_turn` (`{"BeginCombat": n, "End": m}`, zeros dropped, placed
-//! at the first old key).
+//! at the first old key). Each `OpponentLandColors` mana clause must also be rewritten to
+//! `AnyProduceableBy`, since the decoder no longer accepts the old tag (the removed
+//! `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim in `docs/LEGACY-COMPAT.md`); that rewrite was
+//! applied in place after the digest above was recorded.
 //!
 //! No env var gates anything here: the headline result — the offer firing on the user's own board
 //! with a FOREIGN play live in the window — is reproducible by anyone who can run the suite.

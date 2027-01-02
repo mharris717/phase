@@ -139,12 +139,12 @@ fn recorded_legacy_spells_cast_total(document: &serde_json::Value) -> Option<u64
         .and_then(serde_json::Value::as_u64)
 }
 
-/// CR 106.7 + CR 105.1 (LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4): a committed dump written before
-/// #11883 carries Exotic Orchard's and Fellwar Stone's clause under the retired
-/// `OpponentLandColors` tag; the production decoder restores each as the colors measure over "a
-/// land an opponent controls".
+/// CR 106.7 + CR 105.1: a committed dump recorded Exotic Orchard's and Fellwar Stone's clause under
+/// the `OpponentLandColors` tag, which the decoder no longer accepts (the removed
+/// `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim in `docs/LEGACY-COMPAT.md`). The tag was rewritten
+/// in place; each clause restores as the colors measure over "a land an opponent controls".
 #[test]
-fn legacy_could_produce_tags_restore_as_any_produceable_by() {
+fn rewritten_could_produce_tags_restore_as_any_produceable_by() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codie_turn14.json.gz");
     let state = restore_committed(&path).expect("the dump restores");
     let lands_an_opponent_controls =

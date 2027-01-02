@@ -28,9 +28,12 @@
 //! `PersistedGameState` cannot deserialize, and a red test on a green engine. Then the retired
 //! `combat_phases_started_this_turn` / `end_steps_started_this_turn` keys must be rewritten to
 //! `steps_started_this_turn` (`{"BeginCombat": n, "End": m}`, zeros dropped, placed at the first
-//! old key).
+//! old key). Each `OpponentLandColors` mana clause must also be rewritten to `AnyProduceableBy`,
+//! since the decoder no longer accepts the old tag (the removed
+//! `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim in `docs/LEGACY-COMPAT.md`); that rewrite was
+//! applied in place after the digest above was recorded.
 //!
-//! The raw member is 21.4 MB and is deliberately NOT tracked; only the 841 KB `.json.gz` is.
+//! The raw member is 21.4 MB and is deliberately NOT tracked; only the 845 KB `.json.gz` is.
 
 use engine::types::game_state::{GameState, PersistedGameState};
 

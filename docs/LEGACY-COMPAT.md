@@ -66,19 +66,6 @@ created card definitions.
 - **Source:** `crates/phase-ast/src/types/ability.rs:41116`
   (`_LEGACY_ORIGIN_DROPPED_SELF_LIBRARY_COST_2026Q4`).
 
-### `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4`
-
-- **Covers:** the `ManaProduction` tags merged into `AnyProduceableBy`
-  (#11883). `"type":"OpponentLandColors"` reads as `AnyProduceableBy` with
-  `measure: Colors` over "a land an opponent controls";
-  `"type":"AnyTypeProduceableBy"` reads as `AnyProduceableBy` with
-  `measure: Types` and its own `land_filter`.
-- **Added in:** 0.142.0.
-- **Removal trigger:** the compile-time check fails after 0.156.x.
-- **Source:** `crates/phase-ast/src/types/ability.rs`
-  (`_LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4`). Committed `.json.gz` dumps
-  carry the old tags; rewrite them in place when the shim is removed.
-
 ### `LEGACY_ENTERS_CAUSE_CORE_TYPES_2026Q4`
 
 - **Covers:** the entering cause of trigger doublers and ability-triggered
@@ -119,6 +106,25 @@ created card definitions.
   `crates/engine/src/game/game_object.rs` (`damage_assignment_basis_serde`).
 
 ## Removed shims
+
+### `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` — REMOVED after v0.156.0
+
+- **Covers:** the `ManaProduction` tags `OpponentLandColors` and
+  `AnyTypeProduceableBy`, merged into `AnyProduceableBy` (#11883).
+- **Added in:** 0.142.0.
+- **Removed after:** 0.156.0, whose next release tripped the tripwire. The two
+  variants of `ManaProductionHelper`, their conversions, and the tripwire were
+  deleted, so both tags now fail to decode. Committed fixtures (`.json.gz`
+  dumps and the phase-ai scenario `.zip` archives) were rewritten in place, in
+  either key order: `OpponentLandColors` became `AnyProduceableBy`
+  with `measure: Colors` over "a land an opponent controls", and
+  `AnyTypeProduceableBy` became `AnyProduceableBy` with `measure: Types` and
+  its own `land_filter`. A `scripts/migrate-dump-fixture.sh --control` run on a
+  fixture it produced now differs by these tags.
+- **Kept:** the old tag inside the recorded activation-tally keys of three
+  fixtures (`niv_parun_curiosity_turn44_4p`, `vanquish_the_horde_manapayment_4p`,
+  `witherbloom_altar_sprout_swarm_4p`). Those keys are text, not decoded as a
+  `ManaProduction`.
 
 ### `LEGACY_TAP_COUNT_X_2026Q4` — REMOVED after v0.149.0
 

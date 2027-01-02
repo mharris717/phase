@@ -4301,18 +4301,6 @@ impl<'de> serde::Deserialize<'de> for ManaProduction {
                         measure: CouldProduceMeasure,
                         land_filter: TargetFilter,
                     },
-                    // LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: pre-#11883 tags,
-                    // merged into `AnyProduceableBy`.
-                    OpponentLandColors {
-                        #[serde(default = "default_quantity_one")]
-                        count: QuantityExpr,
-                    },
-                    // LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4
-                    AnyTypeProduceableBy {
-                        #[serde(default = "default_quantity_one")]
-                        count: QuantityExpr,
-                        land_filter: TargetFilter,
-                    },
                     ChoiceAmongExiledColors {
                         #[serde(default)]
                         source: LinkedExileScope,
@@ -4396,25 +4384,6 @@ impl<'de> serde::Deserialize<'de> for ManaProduction {
                         measure,
                         land_filter,
                     },
-                    // LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: "a land an
-                    // opponent controls could produce", colors measure.
-                    ManaProductionHelper::OpponentLandColors { count } => {
-                        ManaProduction::AnyProduceableBy {
-                            count,
-                            measure: CouldProduceMeasure::Colors,
-                            land_filter: TargetFilter::Typed(
-                                TypedFilter::land().controller(ControllerRef::Opponent),
-                            ),
-                        }
-                    }
-                    // LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: types measure.
-                    ManaProductionHelper::AnyTypeProduceableBy { count, land_filter } => {
-                        ManaProduction::AnyProduceableBy {
-                            count,
-                            measure: CouldProduceMeasure::Types,
-                            land_filter,
-                        }
-                    }
                     ManaProductionHelper::ChoiceAmongExiledColors { source } => {
                         ManaProduction::ChoiceAmongExiledColors { source }
                     }
@@ -15647,7 +15616,7 @@ fn quantity_ref_from_value<E: serde::de::Error>(
 }
 
 /// const fn version-component parser for the compile-time legacy tripwires
-/// (`LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` and the others below it).
+/// (`LEGACY_ASSIGN_DAMAGE_FROM_TOUGHNESS_2026Q4` and the others like it).
 /// `env!` yields a `&'static str` at compile time; this consumes ASCII digits.
 pub(crate) const fn parse_version_component(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -24316,18 +24285,6 @@ where
             .map_err(|_| serde::de::Error::custom(current_err)),
     }
 }
-
-// LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: OpponentLandColors / AnyTypeProduceableBy
-// were merged into AnyProduceableBy { measure, land_filter } (#11883).
-#[allow(dead_code)]
-const _LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: () = {
-    let major = parse_version_component(env!("CARGO_PKG_VERSION_MAJOR"));
-    let minor = parse_version_component(env!("CARGO_PKG_VERSION_MINOR"));
-    assert!(
-        major == 0 && minor <= 156,
-        "LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4: remove the legacy ManaProduction tags; see docs/LEGACY-COMPAT.md"
-    );
-};
 
 // LEGACY_ASSIGN_DAMAGE_FROM_TOUGHNESS_2026Q4: the pre-typed combat-damage
 // assignment rule serialized as the unit tag `AssignDamageFromToughness`.
@@ -59408,11 +59365,11 @@ mod tests {
         );
     }
 
-    /// CR 106.7: the merged could-produce production round-trips, and the two
-    /// pre-#11883 tags it replaced still decode into it
-    /// (LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4).
+    /// CR 106.7: the merged could-produce production round-trips. The removed
+    /// `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim read the two pre-#11883 tags
+    /// it replaced; the decoder now refuses both.
     #[test]
-    fn could_produce_production_decodes_its_legacy_tags() {
+    fn could_produce_production_refuses_its_legacy_tags() {
         let gond_gate = ManaProduction::AnyProduceableBy {
             count: QuantityExpr::Fixed { value: 1 },
             measure: CouldProduceMeasure::Colors,
@@ -59428,36 +59385,31 @@ mod tests {
             gond_gate
         );
 
-        let orchard: ManaProduction = serde_json::from_value(serde_json::json!({
-            "type": "OpponentLandColors",
-            "count": {"type": "Fixed", "value": 1}
-        }))
-        .unwrap();
-        assert_eq!(
-            orchard,
-            ManaProduction::AnyProduceableBy {
-                count: QuantityExpr::Fixed { value: 1 },
-                measure: CouldProduceMeasure::Colors,
-                land_filter: TargetFilter::Typed(
-                    TypedFilter::land().controller(ControllerRef::Opponent)
-                ),
-            }
-        );
-
-        let squandered: ManaProduction = serde_json::from_value(serde_json::json!({
-            "type": "AnyTypeProduceableBy",
-            "count": {"type": "Fixed", "value": 1},
-            "land_filter": {"type": "CostPaidObject"}
-        }))
-        .unwrap();
-        assert_eq!(
-            squandered,
-            ManaProduction::AnyProduceableBy {
-                count: QuantityExpr::Fixed { value: 1 },
-                measure: CouldProduceMeasure::Types,
-                land_filter: TargetFilter::CostPaidObject,
-            }
-        );
+        for (legacy_tag, legacy) in [
+            (
+                "OpponentLandColors",
+                serde_json::json!({
+                    "type": "OpponentLandColors",
+                    "count": {"type": "Fixed", "value": 1}
+                }),
+            ),
+            (
+                "AnyTypeProduceableBy",
+                serde_json::json!({
+                    "type": "AnyTypeProduceableBy",
+                    "count": {"type": "Fixed", "value": 1},
+                    "land_filter": {"type": "CostPaidObject"}
+                }),
+            ),
+        ] {
+            let error = serde_json::from_value::<ManaProduction>(legacy)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("unknown variant `{legacy_tag}`")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

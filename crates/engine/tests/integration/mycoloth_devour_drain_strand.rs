@@ -55,6 +55,10 @@
 //! `"requirement":{"requirement":"announced_x"}`), which the decoder no longer
 //! accepts (the removed `LEGACY_TAP_COUNT_X_2026Q4` shim); that rewrite was
 //! applied in place to the turn-20 fixture after the digests above were recorded.
+//! Each `OpponentLandColors` mana clause must also be rewritten to
+//! `AnyProduceableBy`, since the decoder no longer accepts the old tag (the
+//! removed `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim); that rewrite was
+//! applied in place to both fixtures after the digests above were recorded.
 //!
 //! # What these fixtures do and do not prove
 //!

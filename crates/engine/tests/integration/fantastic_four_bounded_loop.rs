@@ -168,8 +168,10 @@ fn load_f4() -> GameState {
 /// green engine. The pre-0.129 `QuantityRef` tag must also be renamed
 /// (`"type":"SpellsCastThisTurn"` → `"type":"SpellsCast"`), which the decoder no longer accepts
 /// (the removed `LEGACY_SPELLS_CAST_LAST_TURN_2026Q4` shim in `docs/LEGACY-COMPAT.md`); that
-/// rename was applied in place after the digest above was recorded. MODE2 below was captured the
-/// same day and needs the same migration.
+/// rename was applied in place after the digest above was recorded. So was the rewrite of each
+/// retired could-produce mana tag to `AnyProduceableBy` (the removed
+/// `LEGACY_COULD_PRODUCE_MANA_TAGS_2026Q4` shim). MODE2 below was captured the same day and needs
+/// the same migration.
 ///
 /// Its distinguishing field is `may_trigger_auto_choices`: it carries the user's stored
 /// "always take" for Sue's CR 603.5 `may`, so guard (b) withholds that pin slot and gate (6)
