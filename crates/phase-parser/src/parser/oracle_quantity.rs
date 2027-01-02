@@ -887,14 +887,14 @@ pub(crate) fn parse_cda_quantity_with_context(
 ) -> Option<QuantityExpr> {
     let text = text.trim().trim_end_matches('.');
 
-    // CR 608.2k: owner-bound possessive pronouns ("its power", "2 plus its
-    // power", "half its toughness"). When the context carries a
+    // CR 608.2k: owner-bound pronouns ("its power", "2 plus its power",
+    // "half its toughness", "the number of counters on it"). When the context carries a
     // `characteristic_pronoun_owner` (set only by the where-X interpreters:
     // `parse_where_x_quantity_expression_with_owner` for boon-granted
     // "it"/"that" tails, and the antecedent rung for a trigger body whose "it"
     // names the trigger event's object — in both the pronoun names that
     // object), the
-    // bare pronoun-characteristic surface binds the owner STRUCTURALLY during
+    // bare pronoun surface binds the owner STRUCTURALLY during
     // this shared parse — every recursive arm below (fractions, multipliers,
     // offsets, sums) re-enters through this same context, so composed and
     // nested forms bind the owner at every level with no post-hoc repair.
@@ -902,12 +902,13 @@ pub(crate) fn parse_cda_quantity_with_context(
     // and fall through to the `Source` arms below unchanged. `None` (every
     // other caller) skips this arm entirely: zero behavior change.
     if let Some(owner) = ctx.characteristic_pronoun_owner {
-        if let Ok((rest, qty)) =
-            nom_quantity::parse_pronoun_characteristic_ref_with_scope(text, owner)
+        if let Ok((_, qty)) = all_consuming(alt((
+            |i| nom_quantity::parse_pronoun_characteristic_ref_with_scope(i, owner),
+            |i| nom_quantity::parse_number_of_counters_on_pronoun_with_scope(i, owner),
+        )))
+        .parse(text)
         {
-            if rest.is_empty() {
-                return Some(QuantityExpr::Ref { qty });
-            }
+            return Some(QuantityExpr::Ref { qty });
         }
     }
 
@@ -1880,19 +1881,19 @@ fn parse_comparative_hand_size_who_clause(
 ///     experience / ticket, so the whole counter class is handled, not one card).
 ///   - `with <N> or more cards in hand` → `HandSize` (Wolfcaller's Howl).
 ///
-/// All shapes are `GE`-against-`Fixed(N)` ("N or more"). The embedded
+/// Thresholds use GE. "No votes" uses EQ against zero. The embedded
 /// `PlayerScope` / `CountScope` is inert at runtime (`candidate_player_scalar`
 /// reads the candidate directly), so a neutral `ScopedPlayer` is emitted to
 /// document "their" / "each player's own" semantics.
-fn parse_player_attribute_predicate(input: &str) -> OracleResult<'_, PlayerFilter> {
+pub(crate) fn parse_player_attribute_predicate(input: &str) -> OracleResult<'_, PlayerFilter> {
     let (input, relation) = parse_player_population(input)?;
-    let (input, (attr, count)) = parse_player_attribute_attr_clause(input)?;
+    let (input, (attr, comparator, count)) = parse_player_attribute_attr_clause(input)?;
     Ok((
         input,
         PlayerFilter::PlayerAttribute {
             relation,
             attr: Box::new(attr),
-            comparator: Comparator::GE,
+            comparator,
             value: Box::new(QuantityExpr::Fixed { value: count }),
         },
     ))
@@ -2041,12 +2042,18 @@ fn parse_battlefield_entries_attr_clause(input: &str) -> OracleResult<'_, (Quant
 /// `parse_player_attribute_predicate` without the leading population word.
 pub(crate) fn parse_player_attribute_attr_clause(
     input: &str,
-) -> OracleResult<'_, (QuantityRef, i32)> {
+) -> OracleResult<'_, (QuantityRef, Comparator, i32)> {
     alt((
-        parse_player_counter_attr_clause,
-        parse_hand_size_attr_clause,
-        parse_cards_drawn_attr_clause,
-        parse_battlefield_entries_attr_clause,
+        nom_quantity::parse_received_no_votes_clause,
+        nom::combinator::map(
+            alt((
+                parse_player_counter_attr_clause,
+                parse_hand_size_attr_clause,
+                parse_cards_drawn_attr_clause,
+                parse_battlefield_entries_attr_clause,
+            )),
+            |(attr, count)| (attr, Comparator::GE, count),
+        ),
     ))
     .parse(input)
 }
@@ -2938,16 +2945,9 @@ pub(crate) fn parse_for_each_clause_expr_deferred(
 /// Uses `All` (not `Controller`) because Oracle text counts every other
 /// spell, including opponents'.
 fn parse_other_spells_cast_this_turn_for_each(clause: &str) -> Option<QuantityExpr> {
-    let (rest, _) = (
-        tag::<_, _, OracleError<'_>>("other "),
-        alt((tag("spell"), tag("spells"))),
-        tag(" cast this turn"),
-    )
+    all_consuming(nom_quantity::parse_other_spells_cast_this_turn)
         .parse(clause.trim())
         .ok()?;
-    if !rest.trim().is_empty() {
-        return None;
-    }
     Some(QuantityExpr::ClampMin {
         inner: Box::new(QuantityExpr::Offset {
             inner: Box::new(QuantityExpr::Ref {
@@ -3723,7 +3723,7 @@ pub(crate) fn parse_for_each_clause(clause: &str) -> Option<QuantityRef> {
     // affected set, so it takes the `_deferred` entry below; for everyone else
     // the pronoun names the ability's own object — exactly what `Source` meant
     // before the scope started carrying provenance, so the AST is unchanged.
-    settle_deferred_counter_anaphor_ref(&mut qty);
+    settle_deferred_counter_anaphor_ref(&mut qty, ObjectScope::Source);
     Some(qty)
 }
 
@@ -3833,11 +3833,11 @@ pub(crate) fn has_kinds_pronoun_census_tail(text: &str) -> bool {
     .is_some()
 }
 
-/// CR 608.2k: Collapse an unbound deferred counter anaphor back to `Source`.
-fn settle_deferred_counter_anaphor_ref(qty: &mut QuantityRef) {
+/// CR 608.2k: bind a deferred counter anaphor to `referent`.
+fn settle_deferred_counter_anaphor_ref(qty: &mut QuantityRef, referent: ObjectScope) {
     if let QuantityRef::CountersOn { scope, .. } = qty {
         if *scope == ObjectScope::Anaphoric {
-            *scope = ObjectScope::Source;
+            *scope = referent;
         }
     }
 }
@@ -3872,9 +3872,12 @@ pub(crate) fn parse_for_each_clause_with_context(
         PlayerAntecedents::for_each_iteration(ctx),
         ctx,
     )?;
-    // CR 608.2k: same settle as `parse_for_each_clause` — the counter-COUNT
-    // anaphor keeps its established reading here, the ability's own object.
-    settle_deferred_counter_anaphor_ref(&mut qty);
+    // CR 608.2k: "it" is the object the trigger is about, else the ability's own object.
+    let referent = ctx
+        .player_antecedents()
+        .characteristic_pronoun_owner
+        .unwrap_or(ObjectScope::Source);
+    settle_deferred_counter_anaphor_ref(&mut qty, referent);
     Some(qty)
 }
 
@@ -4611,6 +4614,31 @@ mod tests {
                 "a '{clause}' population must not reach the 'this way' token context"
             );
         }
+    }
+
+    #[test]
+    fn vote_absence_is_equality_and_thresholds_stay_inclusive() {
+        for (phrase, expected, n) in [
+            ("player who received no votes", Comparator::EQ, 0),
+            (
+                "opponent with three or more cards in hand",
+                Comparator::GE,
+                3,
+            ),
+        ] {
+            let (
+                "",
+                PlayerFilter::PlayerAttribute {
+                    comparator, value, ..
+                },
+            ) = parse_player_attribute_predicate(phrase).unwrap()
+            else {
+                panic!("{phrase}")
+            };
+            assert_eq!(comparator, expected);
+            assert_eq!(*value, QuantityExpr::Fixed { value: n });
+        }
+        assert!(parse_player_attribute_predicate("player who received two or more votes").is_err());
     }
 
     /// DynQty subgroup D / Matrix #1 — the comparative hand-size producer builds the

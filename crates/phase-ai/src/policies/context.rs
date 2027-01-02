@@ -1,4 +1,6 @@
-use engine::ai_support::{AiDecisionContext, CandidateAction};
+use engine::ai_support::{
+    analyze_land_plays, AiDecisionContext, CandidateAction, LandAnalysis, LandAnalysisLimits,
+};
 use engine::game::ability_utils::modal_spell_mode_ability_refs;
 use engine::game::casting::can_pay_cost_after_auto_tap;
 use engine::game::effects::deal_damage::DivisionDamage;
@@ -25,6 +27,13 @@ use engine::types::game_state::CastPaymentMode;
 
 use super::self_cost::BenefitAppraisal;
 
+pub(crate) const LAND_LIMITS: LandAnalysisLimits = LandAnalysisLimits {
+    max_lands: 7,
+    max_spell_sources: 16,
+};
+
+pub(crate) use super::land_sequencing::mandatory_return_face;
+
 /// Position of the node being scored within the current AI decision's search
 /// tree. `Root` is the node the AI will actually commit an action at
 /// (`score_candidates_core`); `Lookahead` is any hypothetical node inside beam
@@ -42,6 +51,8 @@ pub enum SearchDepth {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static NORMALIZED_LANDS: std::cell::RefCell<Vec<(ObjectId, LandKey)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static LAND_WORK: std::cell::Cell<Option<engine::ai_support::LandAnalysisWork>> = const { std::cell::Cell::new(None) };
     pub(crate) static LAND_ANALYSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -84,6 +95,8 @@ pub struct PolicySweep<'a> {
     pub(crate) state: &'a GameState,
     pub(crate) decision: &'a AiDecisionContext,
     pub(crate) stack: super::stack_awareness::StackForecast<'a>,
+    /// Covered spell backs at this root, independent of the ranked tie-break.
+    pub(crate) keep_spell: Vec<ObjectId>,
     pub(crate) land_preference: Option<LandPreference>,
     /// Filled by the first option of a sacrifice payment; one sweep is one
     /// decision, so the rest reuse it.
@@ -100,6 +113,7 @@ impl<'a> PolicySweep<'a> {
             state,
             decision,
             stack: super::stack_awareness::StackForecast::new(state),
+            keep_spell: Vec::new(),
             land_preference: None,
             sacrifice_payment: None,
             dealers: Default::default(),
@@ -107,12 +121,17 @@ impl<'a> PolicySweep<'a> {
         }
     }
 
-    /// Only searched roots, including parallel workers, use this tie-break
-    /// under the search continuation. Without an accepted rung the scorer
-    /// rebuilds the ordinary floor. Only the canonical chooser redirects land draws,
-    /// and only from one ranked land to another.
-    /// The score-only worker selector uses ordinary softmax and ranked_receipt.
-    /// Candidate traces build a fresh sweep and show the old card-local verdict.
+    /// Searched chooser and score_candidates roots (including workers) can
+    /// preserve spells even without a preference. A retry without an accepted
+    /// rung drops the ranking but keeps the veto. Only the canonical chooser
+    /// redirects ranked draws. Workers discard nonfinite rows before transport.
+    /// Fresh registry calls, traces, planner-local sweeps, VeryEasy/Easy and
+    /// earlier shortcuts (including sole-land selection) get neither decision.
+    ///
+    /// Requires no determinization, fewer than 128 battlefield objects, actor
+    /// priority and a live deadline. The engine checks active-player authority,
+    /// nonshared main phase, empty stack, complete owned hand domain, last drop
+    /// and at most 16 frozen sources. Unsupported entries cannot witness coverage.
     /// On the last drop, rank at least two forecastable plays among two to
     /// seven issued hand lands. Prefer more castable hand or commander sources.
     /// A pending trigger from the land itself gives that play zero casts, even
@@ -136,32 +155,59 @@ impl<'a> PolicySweep<'a> {
         config: &AiConfig,
         deadline: engine::util::Deadline,
     ) {
-        use engine::ai_support::{analyze_land_plays, LandAnalysisLimits};
         if config.search.determinization_samples != 0
             || crate::search::has_large_battlefield(self.state)
             || !matches!(self.state.waiting_for, WaitingFor::Priority { player } if player == ai_player)
         {
             return;
         }
-        const LIMITS: LandAnalysisLimits = LandAnalysisLimits {
-            max_lands: 7,
-            max_spell_sources: 16,
-        };
-        let issued = &self.decision.candidates;
-        let lands = issued
+        let lands = self
+            .decision
+            .candidates
             .iter()
             .filter(|c| matches!(c.action, GameAction::PlayLand { .. }))
             .count();
-        if lands < 2 || lands > usize::from(LIMITS.max_lands) {
-            return;
+        if (2..=usize::from(LAND_LIMITS.max_lands)).contains(&lands) {
+            if let Some(analysis) = self.land_analysis(ai_player, deadline) {
+                self.install_land_preference(ai_player, &analysis);
+            }
         }
+    }
+
+    /// Always acquire on the complete issued domain, even for a sole land.
+    pub(crate) fn land_analysis(
+        &self,
+        actor: PlayerId,
+        deadline: engine::util::Deadline,
+    ) -> Option<LandAnalysis> {
         #[cfg(test)]
         LAND_ANALYSES.with(|n| n.set(n.get() + 1));
-        if let Some(analysis) = analyze_land_plays(self.state, ai_player, issued, LIMITS, deadline)
-        {
-            self.land_preference =
-                super::land_sequencing::land_preference(self.state, ai_player, &analysis);
-        }
+        let result = analyze_land_plays(
+            self.state,
+            actor,
+            &self.decision.candidates,
+            LAND_LIMITS,
+            deadline,
+        );
+        #[cfg(test)]
+        LAND_WORK.set(result.as_ref().map(|analysis| analysis.work));
+        result
+    }
+
+    pub(crate) fn install_land_preference(&mut self, actor: PlayerId, analysis: &LandAnalysis) {
+        (self.keep_spell, self.land_preference) = self.land_ranking(actor, analysis, |_| false);
+    }
+
+    pub(crate) fn land_ranking(
+        &self,
+        actor: PlayerId,
+        analysis: &LandAnalysis,
+        held: impl Fn(ObjectId) -> bool,
+    ) -> (Vec<ObjectId>, Option<LandPreference>) {
+        let keep = super::land_sequencing::keep_spell(self, analysis, held);
+        let preference =
+            super::land_sequencing::land_preference(self.state, actor, analysis, &keep);
+        (keep, preference)
     }
 
     /// CR 601.2h: whether `player` can pay `cost` for `spell`, the one spell being

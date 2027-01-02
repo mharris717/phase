@@ -22,6 +22,10 @@ use serde::Serialize;
 
 use crate::game::ability_utils::{choose_target_for_ability, TargetSelectionAdvance};
 use crate::game::casting;
+use crate::game::derived::continuously_revealed_cards;
+use crate::game::effects::reveal_hand;
+use crate::game::functioning_abilities::static_kind_present;
+use crate::game::game_object::GameObject;
 use crate::game::layers;
 use crate::game::mana_abilities;
 use crate::game::mana_abilities::ManaActivationPurpose;
@@ -30,8 +34,8 @@ use crate::game::priority::{standing_priority_pass, StandingPriorityPass};
 use crate::game::restrictions;
 use crate::game::triggers;
 use crate::types::ability::{
-    AbilityBlockEntry, AbilityKind, ChoiceType, CounterCostSelection, TapCreaturesSelectionMode,
-    TargetRef, TriggerDefinition,
+    AbilityBlockEntry, AbilityKind, ChoiceType, CounterCostSelection, Effect, StaticDefinition,
+    TapCreaturesSelectionMode, TargetRef, TriggerDefinition,
 };
 use crate::types::actions::{GameAction, MulliganChoice};
 use crate::types::card_type::CoreType;
@@ -43,6 +47,7 @@ use crate::types::identifiers::ObjectId;
 use crate::types::mana::ManaCost;
 use crate::types::phase::Phase;
 use crate::types::player::PlayerId;
+use crate::types::statics::{StaticMode, StaticModeKind};
 use crate::types::zones::Zone;
 
 /// The engine owns copy-source enumeration: which zone the filter names
@@ -83,9 +88,13 @@ pub use filter::{
 #[cfg(feature = "test-support")]
 pub use land_development::analyze_land_plays_with_work;
 pub use land_development::{
-    analyze_land_plays, LandAnalysis, LandAnalysisLimits, LandAnalysisWork, LandPlayFacts,
+    analyze_land_plays, LandAnalysis, LandAnalysisLimits, LandAnalysisWork, LandMana,
+    LandPlayFacts, PaidLand,
 };
-pub use land_return::{mandatory_land_return_prompt, LandReturnOption, LandReturnPrompt};
+pub use land_return::{
+    is_mandatory_land_return_trigger, mandatory_land_return_prompt, LandReturnOption,
+    LandReturnPrompt,
+};
 pub use payment_continuation::{
     classify_payment_continuation, finalizes_in_one_step, settling_spell_costs,
     witness_payment_continuation, witness_payment_continuations, witness_targeted_cast_offer,
@@ -112,6 +121,122 @@ pub use prospective_mana::{
     is_pact_payment_cast, CertifiedFetchFollowUp, CertifiedFetchPrompt, CertifiedPactPlan,
     PactPlanState,
 };
+
+/// Structural upper bound for one call to `is_pact_payment_cast`. Reserve
+/// the whole slice before iteration, then each possible descent before
+/// following it. Only the existing predicate interprets payment semantics.
+pub fn pact_cast_work(
+    abilities: &[crate::types::ability::AbilityDefinition],
+    budget: usize,
+) -> Option<usize> {
+    use crate::types::ability::{AbilityCost, Effect};
+    let mut left = budget.checked_sub(abilities.len())?;
+    for root in abilities.iter().filter(|a| a.kind == AbilityKind::Spell) {
+        let mut node = root;
+        loop {
+            left = left.checked_sub(1)?;
+            if let Effect::CreateDelayedTrigger { effect, .. } = node.effect.as_ref() {
+                left = left.checked_sub(1)?;
+                if effect.sub_ability.is_some() {
+                    left = left.checked_sub(1)?;
+                }
+                if let Effect::PayCost {
+                    cost:
+                        AbilityCost::Mana {
+                            cost: ManaCost::Cost { shards, .. },
+                        },
+                    ..
+                } = effect.effect.as_ref()
+                {
+                    left = left.checked_sub(shards.len())?;
+                }
+            }
+            let Some(child) = node.sub_ability.as_deref() else {
+                break;
+            };
+            // The authority guards a child before visiting it recursively.
+            left = left.checked_sub(1)?;
+            node = child;
+        }
+    }
+    Some(budget - left)
+}
+
+/// Conservative timing evidence, not a legality check. A visible prohibition
+/// can become applicable before the stack clears (CR 305.1 and CR 101.2).
+/// Exhaustion returns None. The one continuous disclosure gather, including
+/// condition evaluation, is separate from the structural inspection budget.
+pub fn visible_land_play_prohibition(
+    state: &GameState,
+    actor: PlayerId,
+    cast_sources: &[ObjectId],
+    remaining: &mut usize,
+) -> Option<bool> {
+    fn prohibits(defs: &[StaticDefinition], left: &mut usize) -> Option<bool> {
+        *left = left.checked_sub(defs.len())?;
+        Some(
+            defs.iter()
+                .any(|d| matches!(&d.mode, StaticMode::Other(name) if name == "CantPlayLand")),
+        )
+    }
+    fn inspect(obj: &GameObject, left: &mut usize) -> Option<bool> {
+        // CR 613.1f: use live abilities after grants and removal.
+        if prohibits(obj.static_definitions.as_slice(), left)? {
+            return Some(true);
+        }
+        *left = left.checked_sub(obj.abilities.len())?;
+        for root in obj
+            .abilities
+            .iter()
+            .filter(|a| matches!(a.kind, AbilityKind::Activated | AbilityKind::Spell))
+        {
+            let mut next = Some(root);
+            while let Some(node) = next {
+                *left = left.checked_sub(1)?;
+                if let Effect::GenericEffect {
+                    static_abilities, ..
+                } = node.effect.as_ref()
+                {
+                    if prohibits(static_abilities, left)? {
+                        return Some(true);
+                    }
+                }
+                next = node.sub_ability.as_deref();
+            }
+        }
+        Some(false)
+    }
+    let lookup = |id: &ObjectId, left: &mut usize| {
+        *left = left.checked_sub(1)?;
+        state.objects.get(id)
+    };
+    for id in &state.battlefield {
+        let obj = lookup(id, remaining)?;
+        // CR 702.26b: phased-out permanents are treated as nonexistent.
+        if !obj.is_phased_out() && inspect(obj, remaining)? {
+            return Some(true);
+        }
+    }
+    for id in cast_sources {
+        if inspect(lookup(id, remaining)?, remaining)? {
+            return Some(true);
+        }
+    }
+    if !static_kind_present(state, StaticModeKind::RevealHand)
+        && !static_kind_present(state, StaticModeKind::RevealTopOfLibrary)
+    {
+        return Some(false);
+    }
+    // CR 701.20a: use current continuous disclosures, not past reveals or looks.
+    for id in continuously_revealed_cards(state) {
+        let obj = lookup(&id, remaining)?;
+        if obj.owner != actor && inspect(obj, remaining)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 pub use swarm::{
     adversarial_swarm_witness, SwarmCombatWitness, SwarmWitnessIndeterminate, SwarmWitnessResult,
     SWARM_WITNESS_MAX_DECLARATIONS,
@@ -245,6 +370,40 @@ pub(crate) fn structurally_valid_search_selection(state: &GameState, action: &Ga
     }
 
     crate::game::effects::search_library::selection_satisfies_constraint(state, chosen, constraint)
+}
+
+/// CR 608.2d: whether the reducer's submission guard admits a `SelectCards`
+/// answering a hand reveal or look (`validate_reveal_selection`, or
+/// `declines_reveal_choice` for an optional prompt). Without this arm, a hand
+/// published as one answer per card resolves the spell once per card.
+///
+/// The verdict is the submission guard's, not the apply's: an admitted answer
+/// can still fail later in the same action.
+///
+/// CR 601.2h + CR 602.2b + CR 605.3b: while a cast or an activation is in
+/// progress (a Metalworker reveal included), the answer resumes work that can
+/// still fail for that answer, so the simulation decides.
+pub(crate) fn structurally_valid_reveal_selection(state: &GameState, action: &GameAction) -> bool {
+    let (
+        WaitingFor::RevealChoice {
+            cards,
+            optional,
+            cardinality,
+            purpose,
+            ..
+        },
+        GameAction::SelectCards { cards: chosen },
+    ) = (&state.waiting_for, action)
+    else {
+        return false;
+    };
+
+    if state.withholds_priority() {
+        return false;
+    }
+
+    reveal_hand::declines_reveal_choice(*optional, *cardinality, *purpose, chosen)
+        || reveal_hand::validate_reveal_selection(cards, *cardinality, chosen).is_ok()
 }
 
 /// CR 702.51a / 702.66a / 702.126a: During `ManaPayment`, every structurally
@@ -398,7 +557,8 @@ pub(crate) fn structurally_valid_named_choice_answer(
 
 /// CR 608.2d + CR 614.12a + CR 701.23a + CR 733.2a + CR 733.2b: Whether the pending prompt's
 /// submission guard admits `action`, decided without mutating the game, for a library
-/// search selection ([`structurally_valid_search_selection`]), a named choice from the
+/// search selection ([`structurally_valid_search_selection`]), a hand-reveal selection
+/// ([`structurally_valid_reveal_selection`]), a named choice from the
 /// prompt's enumerated domain ([`structurally_valid_named_choice_answer`]), or a declaration or answer
 /// to a loop-shortcut offer ([`structurally_valid_shortcut_response`]).
 /// `true` means the guard admits the answer; `false` means it rejects it or the
@@ -422,6 +582,7 @@ pub(crate) fn structurally_valid_named_choice_answer(
 /// Conservative by design: `false` only costs a simulation.
 pub fn structurally_valid_prompt_answer(state: &GameState, action: &GameAction) -> bool {
     structurally_valid_search_selection(state, action)
+        || structurally_valid_reveal_selection(state, action)
         || structurally_valid_named_choice_answer(state, action)
         || structurally_valid_shortcut_response(state, action)
 }
@@ -1616,6 +1777,7 @@ fn classify_flat_priority_action(action: &GameAction) -> FlatPriorityActionClass
         | GameAction::ChooseStartingPlayer { .. }
         | GameAction::ChooseDrawStepPlayer { .. }
         | GameAction::ChooseOption { .. }
+        | GameAction::SubmitBid { .. }
         | GameAction::SubmitVoteCandidate { .. }
         | GameAction::SubmitSpellbookDraft { .. }
         | GameAction::SubmitPilePartition { .. }

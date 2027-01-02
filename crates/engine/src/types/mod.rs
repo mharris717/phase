@@ -49,10 +49,10 @@ pub use events::GameEvent;
 pub use format::{DeckCopyLimit, FormatConfig, GameFormat};
 pub use game_state::{
     ActionResult, BattlefieldEntryRecord, CommanderDamageEntry, CostResume, GameState, LKISnapshot,
-    LandPlayRecord, LoopDetectSample, PayCostKind, PendingNextSpellModifier, PendingReplacement,
-    PendingSpellCostReduction, PlayerDeckPool, PriorityPassingMode,
+    LandPlayRecord, LoopDetectSample, ModeUnavailableReason, PayCostKind, PendingNextSpellModifier,
+    PendingReplacement, PendingSpellCostReduction, PlayerDeckPool, PriorityPassingMode,
     ResolutionOptionalPaymentOption, ScheduledTurnControl, SpellCastRecord, StackEntry,
-    StackEntryKind, TransientContinuousEffect, WaitingFor, ZoneChangeRecord,
+    StackEntryKind, TransientContinuousEffect, UnavailableMode, WaitingFor, ZoneChangeRecord,
 };
 pub use game_state_kinds::NextSpellModifier;
 pub use identifiers::{
@@ -66,8 +66,8 @@ pub use interaction::{
 pub use keywords::{Keyword, PartnerType, ProtectionTarget};
 pub use layers::{ActiveContinuousEffect, Layer};
 pub use log::{
-    GameLogEntry, LogBoundary, LogCategory, LogImportance, LogPresentation, LogSegment, LogTone,
-    LogVisibility,
+    GameLogEntry, LogBoundary, LogCategory, LogImportance, LogPresentation, LogRowKind, LogSegment,
+    LogTone, LogVisibility,
 };
 pub use mana::{
     ManaColor, ManaCost, ManaCostShard, ManaPool, ManaRestriction, ManaSourceOutput,

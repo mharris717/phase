@@ -8,19 +8,21 @@ use rand::seq::SliceRandom;
 use crate::types::ability::{
     AbilityCost, ChoiceType, ChosenAttribute, CoinFlipResult, CostPaidObjectSnapshot, DigRestOrder,
     DigRestSplitScope, Effect, EffectKind, ForwardedResultContext, GuessOutcome, LibraryPosition,
-    ParentTargetMissingReason, PendingDamageRiderChoices, QuantityExpr, QuantityRef,
-    ReciprocalZoneChoiceRole, ResolvedAbility, TapCreaturesSelectionMode, TargetRef,
+    ObjectSelectionCardinality, ParentTargetMissingReason, PendingDamageRiderChoices, QuantityExpr,
+    QuantityRef, ReciprocalZoneChoiceRole, ResolvedAbility, TapCreaturesSelectionMode, TargetRef,
 };
 use crate::types::actions::{GameAction, LearnOption, OutsideGameSelection};
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
-    ActionResult, BatchCompletion, CastOfferKind, ChangeZoneCountPolicy, ChosenDamageSource,
-    ContinuationXAnnouncement, CopyChosenSelection, CostResume, EntryWithheldKeep,
-    EntryWithheldPick, GameState, LibraryPlacementContinuation, ManaAmountComposition,
-    OutsideGameChoiceSource, PayCostKind, PayableResource, PendingContinuation,
-    PendingPlayerScopeSacrificeCompletion, VoteRoundState, WaitingFor, ZoneOpponentChooserPurpose,
+    ActionResult, AuctionRound, BatchCompletion, CastOfferKind, ChangeZoneCountPolicy,
+    ChosenDamageSource, ContinuationXAnnouncement, CopyChosenSelection, CostResume,
+    EntryWithheldKeep, EntryWithheldPick, GameState, HighBid, LibraryPlacementContinuation,
+    ManaAmountComposition, OutsideGameChoiceSource, PayCostKind, PayableResource,
+    PendingContinuation, PendingPlayerScopeSacrificeCompletion, VoteRoundState, WaitingFor,
+    ZoneOpponentChooserPurpose,
 };
 use crate::types::identifiers::{ObjectId, TrackedSetId};
+use crate::types::player::PlayerId;
 use crate::types::resolved_commands::{
     ResolvedInformationAudience, ResolvedInformationEdit, ResolvedInformationLifetime,
     ResolvedLibraryArrangementReplayInvariantError,
@@ -1500,11 +1502,11 @@ pub(crate) fn settle_player_choice_after_departure(
     };
     // CR 805.6 + CR 800.4g: the team orders outstanding decisions, including
     // those answered on behalf of departed seats.
-    let table_quality_team_order = source.is_none()
+    let scoped_team_order = source.is_none()
         && persist_player.is_none()
-        && effects::choose::awaits_table_quality_team_order(state);
+        && effects::choose::pending_scoped_team_order(state).is_some();
     if !choice_type.chooses_player()
-        || table_quality_team_order
+        || scoped_team_order
         || (source.is_none() && effects::scoped_library_search::awaits_team_order(state))
         || source.as_ref().is_some_and(|source| {
             source.binding == crate::types::game_state::NamedChoiceSourceBinding::PendingEntry
@@ -1573,6 +1575,7 @@ fn build_outside_game_subset_opponent_chooser(
         purpose: ZoneOpponentChooserPurpose::OutsideGameSubset,
         outside_game_subset: Some(Box::new(subset)),
         suspended_vote: None,
+        suspended_auction: None,
     }
 }
 
@@ -1602,6 +1605,7 @@ pub(crate) fn settle_outside_game_subset_after_departure(
             purpose: ZoneOpponentChooserPurpose::OutsideGameSubset,
             outside_game_subset,
             suspended_vote: _,
+            suspended_auction: _,
             prior_choices,
             ability,
         } => {
@@ -1661,6 +1665,7 @@ pub(crate) fn settle_outside_game_subset_after_departure(
                             purpose: ZoneOpponentChooserPurpose::OutsideGameSubset,
                             outside_game_subset: Some(subset),
                             suspended_vote: None,
+                            suspended_auction: None,
                         });
                     }
                     DepartureSettlement::NotSettled
@@ -1762,9 +1767,14 @@ pub(crate) fn settle_outside_game_subset_after_departure(
 /// or land card from their hand onto the battlefield"; a damaged or lone target
 /// player). A player who left is no longer in the game, so they make no choice:
 /// the offer resolves as declined, and the instruction goes on for the players
-/// still in the game, offering the next seat or finishing it. Reports whether
-/// it settled, so a departed controller's spell the walk continued is not
-/// retired as eliminated.
+/// still in the game, offering the next seat or finishing it.
+///
+/// CR 109.5: a resolving spell's "you may cast" passes to its controller now when the
+/// player it was offered to had only taken control of it
+/// ([`effects::rebind_departed_controllers_cast_offer`]).
+///
+/// Reports whether it settled, so a departed controller's spell the walk continued is
+/// not retired as eliminated.
 pub(crate) fn settle_departed_seat_optional_offer_after_departure(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
@@ -1777,11 +1787,40 @@ pub(crate) fn settle_departed_seat_optional_offer_after_departure(
         return Ok(DepartureSettlement::NotSettled);
     };
     let player = *player;
-    if super::players::is_alive(state, player)
-        || state
+    if super::players::is_alive(state, player) {
+        return Ok(DepartureSettlement::NotSettled);
+    }
+    let passed_to = effects::rebind_departed_controllers_cast_offer(state);
+    if let Some(controller) = passed_to {
+        state.edit_waiting_for(|waiting| {
+            if let WaitingFor::OptionalEffectChoice { player, .. } = waiting {
+                *player = controller;
+            }
+        });
+        let offered: Vec<ObjectId> = state
             .active_optional_effect_frame()
-            .is_none_or(|frame| frame.ability.scoped_player != Some(player))
-    {
+            .into_iter()
+            .flat_map(|frame| &frame.ability.targets)
+            .filter_map(|target| match target {
+                TargetRef::Object(id) => Some(*id),
+                TargetRef::Player(_) => None,
+            })
+            .collect();
+        show_offered_library_cards(state, controller, &offered);
+    }
+    let nobody_can_accept = state.active_optional_effect_frame().is_some_and(|frame| {
+        if passed_to.is_some() {
+            // CR 608.2d: a player can't choose an impossible option.
+            effects::optional_instruction_is_infeasible(
+                state,
+                &frame.ability,
+                state.resolving_stack_entry.as_ref(),
+            )
+        } else {
+            frame.ability.scoped_player == Some(player)
+        }
+    });
+    if !nobody_can_accept {
         return Ok(DepartureSettlement::NotSettled);
     }
     let event_start = events.len();
@@ -1801,44 +1840,293 @@ pub(crate) fn settle_departed_seat_optional_offer_after_departure(
     Ok(DepartureSettlement::Settled)
 }
 
-/// CR 800.4a + CR 101.4 + CR 608.2m + CR 102.1: after a player leaves, settle
-/// the open "up to" zone choice of an "each player" seat that player held
-/// (Sail into the West's "each player returns up to two cards from their
-/// graveyard to their hand"). Every candidate left the game with its owner, so
-/// the departed seat's prompt admits only the empty answer; answering it
-/// continues the walk for the players still in the game. Reports whether it
-/// settled, so a departed controller's spell the walk continued is not retired
-/// as eliminated.
+/// CR 608.2g: a cast that a resolving spell or ability offers, read before players
+/// leave: an open free-cast window (Villainous Wealth), or the face, form, targets
+/// or payment of one card (The Caretaker casting an opponent's prototype card).
+pub(crate) struct ResolutionCastOffer {
+    player: crate::types::player::PlayerId,
+    /// The card being cast; `None` while the window itself is open.
+    hit_card: Option<ObjectId>,
+    /// How the resolution goes on if the card isn't cast. Kept in a permission on the
+    /// card, which the departure can take away.
+    cleanup: crate::types::ability::ResolutionCastCleanup,
+    /// The same offer as a window, for another player to answer.
+    window: Option<FreeCastWindowResume>,
+    /// CR 109.5: whether the offer is the resolving spell's own "you may cast", so it
+    /// belongs to whoever controls that spell.
+    belongs_to_spell: bool,
+}
+
+/// CR 109.5: the controller of the resolving instant or sorcery spell `source_id`.
+/// `None` for an ability, whose controller is fixed.
+fn resolving_spell_controller(
+    state: &GameState,
+    source_id: ObjectId,
+) -> Option<crate::types::player::PlayerId> {
+    let entry = state.resolving_stack_entry.as_ref().filter(|entry| {
+        entry.source_id == source_id
+            && matches!(
+                entry.kind,
+                crate::types::game_state::StackEntryKind::Spell { .. }
+            )
+    })?;
+    Some(super::stack::resolving_object_controller(state, entry))
+}
+
+/// The zone the resolving spell's pick reads, and the cards in it when that zone is a
+/// graveyard, which can be any player's ([`effects::cast_from_zone::resolution_pick_zone`]).
+/// A hand is the caster's own, so a window reads it again for whoever that is.
+fn resolving_spell_pick_pool(state: &GameState) -> Option<(Zone, Vec<ObjectId>)> {
+    let spell = state.resolving_stack_entry.as_ref()?.ability()?;
+    let zone = effects::cast_from_zone::resolution_pick_zone(spell)?;
+    let pool = if zone == Zone::Graveyard {
+        state
+            .players
+            .iter()
+            .flat_map(|player| player.graveyard.iter().copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some((zone, pool))
+}
+
+/// The [`ResolutionCastOffer`] that is open now, if any.
+pub(crate) fn capture_resolution_cast_offer(state: &GameState) -> Option<ResolutionCastOffer> {
+    if let Some(window) = FreeCastWindowResume::from_open_window(&state.waiting_for) {
+        let cleanup = window.resolution_request().cleanup;
+        return Some(ResolutionCastOffer {
+            player: window.controller,
+            hit_card: None,
+            belongs_to_spell: resolving_spell_controller(state, cleanup.source_id)
+                == Some(window.controller),
+            cleanup,
+            window: Some(window),
+        });
+    }
+    let (player, hit_card, permission_index) = if let Some((hit_card, permission_index)) =
+        casting::resolution_owned_election_permission(state, &state.waiting_for)
+    {
+        (
+            state.waiting_for.acting_player()?,
+            hit_card,
+            permission_index,
+        )
+    } else {
+        let owner = *state.live_pending_cast_owners().first()?;
+        let pending = state
+            .pending_cast_at(owner)
+            .filter(|pending| pending.activation_ability_index.is_none())?;
+        (
+            pending.ability.controller,
+            pending.object_id,
+            pending.casting_permission_index?,
+        )
+    };
+    let card = state.objects.get(&hit_card)?;
+    let cleanup =
+        casting::resolution_cast_cleanup(state, player, hit_card, card.card_id, permission_index)
+            .ok()??
+            .clone();
+    Some(ResolutionCastOffer {
+        player,
+        hit_card: Some(hit_card),
+        belongs_to_spell: resolving_spell_controller(state, cleanup.source_id) == Some(player),
+        window: FreeCastWindowResume::from_permission(
+            card,
+            card.casting_permissions.get(permission_index.0)?,
+            resolving_spell_pick_pool(state),
+        ),
+        cleanup,
+    })
+}
+
+/// CR 608.2c + CR 800.4a: after players leave, bring a [`ResolutionCastOffer`] back in
+/// line with the players and cards still in the game:
+///
+/// - Its player left, having only taken control of the resolving spell
+///   (Commandeer on Villainous Wealth). "You may cast" means the spell's controller
+///   now (CR 109.5), so the window opens again for that player, with the casts and
+///   mana value the departed player left. A cast they had not finished is undone: its
+///   permission and choices went with them (`retire_resolution_cast_permissions` and
+///   `abandon_pending_casts` in `elimination.rs`), and the card is offered again. An
+///   offer of one specific card (Knowledge Exploitation) becomes a window over that
+///   card, and a card picked before its cast (Baral's Expertise, Sorcerous Squall) a
+///   window over every card the spell's controller can pick now. Only a free cast is
+///   offered again; one with a cost, or of a transformed card, is given up. The
+///   spell's other instructions are its controller's too. A "may" or a pick that is
+///   still open is handed on by [`settle_departed_seat_optional_offer_after_departure`]
+///   or [`settle_cast_pick_after_departure`].
+/// - Its player left with the resolving object: the offer ends with them.
+/// - Its player is still here, but the card left with its owner. It can't be cast, so
+///   the offer is settled as if its player had declined, and the resolution goes on.
+/// - Its player is still here and the window is open: a card that can no longer be cast
+///   is no longer listed. Without any, the window ends.
+///
+/// An offer whose player and card are still there is left alone. `departure_sweep` is
+/// the span of `events` that the departure's own object sweep produced.
+pub(crate) fn settle_resolution_cast_offer_after_departure(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    offer: Option<ResolutionCastOffer>,
+    departure_sweep: std::ops::Range<usize>,
+    departure_triggers: DepartureTriggers,
+) -> Result<DepartureSettlement, EngineError> {
+    let Some(ResolutionCastOffer {
+        player,
+        hit_card,
+        cleanup,
+        window,
+        belongs_to_spell,
+    }) = offer
+    else {
+        return Ok(DepartureSettlement::NotSettled);
+    };
+    let departed = moved_by_departure(&events[departure_sweep]);
+    let event_start = events.len();
+    let waiting_for = if !super::players::is_alive(state, player) {
+        let Some(controller) = belongs_to_spell
+            .then(|| resolving_spell_controller(state, cleanup.source_id))
+            .flatten()
+            .filter(|&controller| super::players::is_alive(state, controller))
+        else {
+            return Ok(DepartureSettlement::NotSettled);
+        };
+        effects::rebind_departed_controllers_instructions(state);
+        match window.and_then(|window| window.after_departure(controller, &departed)) {
+            Some(window) => window.reoffer_or_finish(state, events),
+            None => finish_with_continuation(state, controller, events),
+        }
+    } else if let Some(hit_card) = hit_card {
+        let still_open = matches!(
+            &state.waiting_for,
+            WaitingFor::ModalFaceChoice { object_id, .. }
+                | WaitingFor::AlternativeCastChoice { object_id, .. } if *object_id == hit_card
+        );
+        let card_is_here = state
+            .objects
+            .get(&hit_card)
+            .is_some_and(|card| super::players::is_alive(state, card.owner));
+        let cast_was_abandoned = matches!(state.waiting_for, WaitingFor::Priority { .. })
+            && state.live_pending_cast_owners().is_empty();
+        if card_is_here || !(still_open || cast_was_abandoned) {
+            return Ok(DepartureSettlement::NotSettled);
+        }
+        abort_resolution_cast(state, player, hit_card, cleanup, events)?
+    } else {
+        let Some(window) = FreeCastWindowResume::from_open_window(&state.waiting_for) else {
+            return Ok(DepartureSettlement::NotSettled);
+        };
+        if let Some(offer) = window
+            .after_departure(player, &departed)
+            .and_then(|window| window.reoffer(state))
+        {
+            if offer != state.waiting_for {
+                state.set_waiting_for(offer);
+            }
+            return Ok(DepartureSettlement::NotSettled);
+        }
+        finish_with_continuation(state, player, events)
+    };
+    state.set_waiting_for(waiting_for);
+    if departure_triggers == DepartureTriggers::CollectedByDeparture
+        && matches!(state.waiting_for, WaitingFor::Priority { .. })
+    {
+        super::triggers::collect_unclaimed_triggers_into_deferred(state, events, event_start, None);
+    }
+    super::triggers::park_observer_triggers_if_paused(state, events, event_start);
+    Ok(DepartureSettlement::Settled)
+}
+
+/// CR 800.4a + CR 101.4 + CR 608.2m + CR 609.3 + CR 102.1: after a player leaves,
+/// settle the open choice that player held among cards that all left the game
+/// with them:
+///
+/// - the zone choice of an "each player" seat, "up to" (Sail into the West's
+///   "each player returns up to two cards from their graveyard to their hand") or
+///   exact (the card for Círdan the Shipwright's accepted "may put a permanent card
+///   from their hand onto the battlefield");
+/// - the choice of which cards to reveal from their hand (Blackmail's "target
+///   player reveals three cards from their hand").
+///
+/// Only the empty answer remains; answering it continues the resolution for the
+/// players still in the game. Reports whether it settled, so a departed
+/// controller's spell the walk continued is not retired as eliminated.
 pub(crate) fn settle_departed_seat_zone_choice_after_departure(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
     departure_triggers: DepartureTriggers,
 ) -> Result<DepartureSettlement, EngineError> {
-    let WaitingFor::EffectZoneChoice {
-        player,
-        cards,
-        min_count: 0,
-        up_to: true,
-        effect_kind: EffectKind::ChangeZone,
-        is_cost_payment: false,
-        mass_library_order: None,
-        zone,
-        ..
-    } = &state.waiting_for
-    else {
-        return Ok(DepartureSettlement::NotSettled);
-    };
-    if super::players::is_alive(state, *player)
-        || cards.iter().any(|card| {
-            state
-                .objects
-                .get(card)
-                .is_some_and(|object| object.zone == *zone)
-        })
-    {
-        return Ok(DepartureSettlement::NotSettled);
+    match &state.waiting_for {
+        WaitingFor::EffectZoneChoice {
+            player,
+            cards,
+            min_count,
+            up_to,
+            effect_kind: EffectKind::ChangeZone,
+            is_cost_payment: false,
+            mass_library_order: None,
+            zone,
+            ..
+        } => {
+            if (*up_to && *min_count != 0)
+                || super::players::is_alive(state, *player)
+                || cards.iter().any(|card| {
+                    state
+                        .objects
+                        .get(card)
+                        .is_some_and(|object| object.zone == *zone)
+                })
+            {
+                return Ok(DepartureSettlement::NotSettled);
+            }
+        }
+        WaitingFor::RevealChoice {
+            player,
+            cardinality,
+            purpose,
+            pending_mana_ability: None,
+            ..
+        } if purpose.selection_is_the_reveal(*cardinality) => {
+            let revealer = *player;
+            // CR 109.5 + CR 800.4a: when the departed player had only taken control
+            // of the spell, "you choose one of them" is its controller's now.
+            effects::rebind_departed_controllers_instructions(state);
+            if super::players::is_alive(state, revealer) {
+                return Ok(DepartureSettlement::NotSettled);
+            }
+            state.edit_waiting_for(|waiting| {
+                if let WaitingFor::RevealChoice {
+                    cards, cardinality, ..
+                } = waiting
+                {
+                    cards.clear();
+                    if let ObjectSelectionCardinality::Exactly { count } = cardinality {
+                        *count = 0;
+                    }
+                }
+            });
+        }
+        _ => return Ok(DepartureSettlement::NotSettled),
     }
-    let waiting_for = state.waiting_for.clone();
+    let mut waiting_for = state.waiting_for.clone();
+    if let WaitingFor::EffectZoneChoice {
+        count,
+        min_count,
+        up_to,
+        ..
+    } = &mut waiting_for
+    {
+        // CR 800.4f + CR 118.12: the departed chooser paid neither half.
+        if !*up_to {
+            if let Some(frame) = state.active_ability_continuation_frame_mut() {
+                frame.pending.record_effect_completion(false);
+            }
+            effects::change_zone::consume_absorbed_self_move(state);
+        }
+        *count = 0;
+        *min_count = 0;
+    }
     let event_start = events.len();
     let outcome = handle_resolution_choice(
         state,
@@ -1846,15 +2134,7 @@ pub(crate) fn settle_departed_seat_zone_choice_after_departure(
         GameAction::SelectCards { cards: Vec::new() },
         events,
     )?;
-    if departure_triggers == DepartureTriggers::CollectedByDeparture
-        && matches!(
-            &outcome,
-            ResolutionChoiceOutcome::WaitingFor(WaitingFor::Priority { .. })
-        )
-    {
-        super::triggers::collect_unclaimed_triggers_into_deferred(state, events, event_start, None);
-    }
-    adopt_departure_choice_outcome(state, events, outcome, event_start);
+    adopt_answer_after_departure(state, events, departure_triggers, event_start, outcome);
     Ok(DepartureSettlement::Settled)
 }
 
@@ -1870,9 +2150,10 @@ enum ZoneChoiceDepartureRefresh {
     /// nothing when nothing is chosen (CR 609.3). Plargg and Nassari's cast
     /// window over "the other cards exiled this way" (`FreeCastFromZones`)
     /// receives its batch even when it is empty, so it offers nothing rather
-    /// than reading an unrestricted exile scan. A move of the pick (Godsend's
-    /// "you may exile one of those creatures": `ChangeZone` or `Bounce` of the
-    /// pick) is told that nothing was chosen, so it moves nothing.
+    /// than reading an unrestricted exile scan. An instruction that acts on the
+    /// pick (Godsend's "you may exile one of those creatures", Blackmail's "that
+    /// player discards that card", Wingbright Thief's "that card perpetually
+    /// gains") is told that nothing was chosen, so it does nothing.
     StoredCandidates,
     /// CR 701.39a: Bolster's tie-break. Its candidates are the creatures tied
     /// for least toughness, a fact of the live battlefield, so they are
@@ -1880,11 +2161,13 @@ enum ZoneChoiceDepartureRefresh {
     BolsterTie,
 }
 
-/// The departure refresh for the open zone choice of `chooser` whose answer
-/// `chain` consumes, or `None` when the prompt is left as it is.
+/// The departure refresh for the open zone choice of `chooser` among `offered`
+/// whose answer `chain` consumes, or `None` when the prompt is left as it is.
 fn zone_choice_departure_refresh(
+    state: &GameState,
     chain: &ResolvedAbility,
     chooser: crate::types::player::PlayerId,
+    offered: &[ObjectId],
 ) -> Option<ZoneChoiceDepartureRefresh> {
     match &chain.effect {
         Effect::GainControl {
@@ -1894,12 +2177,20 @@ fn zone_choice_departure_refresh(
         Effect::Bolster { .. } if effects::bolster::awaits_tie_break(chain) => {
             Some(ZoneChoiceDepartureRefresh::BolsterTie)
         }
-        // CR 800.4a + CR 608.2d: "you choose one of them", then move it. When
-        // another player chooses among the controller's cards (Steam Augury), only
-        // the controller's own departure takes candidates away, and the resolving
-        // object goes with them; that prompt is left as it is.
+        // CR 800.4a + CR 608.2d: one of them is chosen, then acted on, by the
+        // controller or by a substitute for a departed one (Blackmail). When another
+        // player chooses among the controller's cards (Steam Augury), only the
+        // controller's own departure takes candidates away, and the resolving object
+        // goes with them; that prompt is left as it is.
         effect
-            if chain.controller == chooser && effects::choose_from_zone::moves_the_pick(effect) =>
+            if effects::choose_from_zone::acts_on_the_pick(effect)
+                && (chain.controller == chooser
+                    || !offered.iter().all(|id| {
+                        state
+                            .objects
+                            .get(id)
+                            .is_some_and(|card| card.owner == chain.controller)
+                    })) =>
         {
             Some(ZoneChoiceDepartureRefresh::StoredCandidates)
         }
@@ -1908,17 +2199,17 @@ fn zone_choice_departure_refresh(
 }
 
 /// CR 800.4a + CR 400.7 + CR 608.2d + CR 609.3: after a player leaves, bring
-/// an open zone choice (`ChooseFromZoneChoice`) whose chooser is still in the
-/// game back in line with the objects still in the game. It covers exactly the
+/// an open zone choice (`ChooseFromZoneChoice`) back in line with the players
+/// and objects still in the game. It covers exactly the
 /// continuations in [`ZoneChoiceDepartureRefresh`]:
 ///
 /// - Expropriate's money ballot ("For each money vote, choose a permanent
 ///   owned by the voter and gain control of it"), Plargg and Nassari's
-///   choice of a nonland card exiled this way, and the controller's own choice
-///   of an object to move (Godsend's "one of those creatures", Cannibalize's
-///   "one of those creatures"). Their candidates were stored
-///   when the prompt was raised; every one this departure moved out of its
-///   zone (an object its departed owner took out of the game, or one the
+///   choice of a nonland card exiled this way, and the choice by the controller,
+///   or by a substitute for a departed one, of an object the next instruction
+///   acts on (Godsend's "one of those creatures", Blackmail's "one of them").
+///   Their candidates were stored when the prompt was raised; every one this
+///   departure moved out of its zone (an object its departed owner took out of the game, or one the
 ///   departed player still controlled and that was exiled) is a new object
 ///   and can't be chosen. With some left, the prompt is re-offered with them,
 ///   asking for no more than remain (CR 609.3). With none left, the choice is
@@ -1932,7 +2223,19 @@ fn zone_choice_departure_refresh(
 ///   bolster does nothing.
 ///
 /// An open `ChangeZone` `EffectZoneChoice` is refreshed by
-/// [`settle_zone_pick_candidates_after_departure`].
+/// [`settle_zone_pick_candidates_after_departure`], a pick of a card to cast by
+/// [`settle_cast_pick_after_departure`], and an open election of who
+/// makes such a choice by [`settle_substitute_election_after_departure`].
+///
+/// CR 109.5 + CR 800.4a: a chooser who left having only taken control of the
+/// resolving spell passes the choice to its controller now, in the cases
+/// [`rebind_departed_controllers_pick`] covers (Blackmail, Memory Leak).
+///
+/// CR 800.4g + CR 800.4h + CR 608.2m: when the chooser of an object the next
+/// instruction acts on left, and the resolving object's controller is gone too (they
+/// were the chooser, or an earlier chooser's substitute was), another player makes
+/// the choice among what is left (Blackmail). An opponent named to choose who leaves
+/// a controller still in the game is not covered (Steam Augury).
 ///
 /// Every other `ChooseFromZoneChoice` is left alone. A per-player iteration and an untargeted
 /// `TargetOnly` object choice have their own departure handling (see
@@ -1952,6 +2255,20 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
     departure_sweep: std::ops::Range<usize>,
     departure_triggers: DepartureTriggers,
 ) -> Result<DepartureSettlement, EngineError> {
+    if matches!(
+        state.waiting_for,
+        WaitingFor::EffectZoneChoice {
+            effect_kind: EffectKind::CastFromZone,
+            ..
+        }
+    ) {
+        return settle_cast_pick_after_departure(
+            state,
+            events,
+            departure_sweep,
+            departure_triggers,
+        );
+    }
     if matches!(state.waiting_for, WaitingFor::EffectZoneChoice { .. }) {
         return settle_zone_pick_candidates_after_departure(
             state,
@@ -1959,6 +2276,80 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
             departure_sweep,
             departure_triggers,
         );
+    }
+    if matches!(
+        state.waiting_for,
+        WaitingFor::ChooseFromZoneOpponentChooser { .. }
+    ) {
+        return settle_substitute_election_after_departure(state, events, departure_sweep);
+    }
+    // CR 104.3a + CR 800.4a + CR 400.7: remove only offered hand
+    // occurrences moved by this departure, preserving the original order.
+    if let WaitingFor::RevealChoice {
+        player,
+        cards,
+        optional: false,
+        decline_runs_continuation: false,
+        pending_mana_ability: None,
+        cardinality: crate::types::ability::ObjectSelectionCardinality::Exactly { .. },
+        ..
+    } = &state.waiting_for
+    {
+        let previous = *player;
+        let departed = moved_by_departure(&events[departure_sweep]);
+        let rebound = if super::players::is_alive(state, previous) {
+            if !cards.iter().any(|id| departed.contains(id)) {
+                return Ok(DepartureSettlement::NotSettled);
+            }
+            None
+        } else {
+            let Some(binding) = effects::rebind_private_hand_placement(state, previous) else {
+                return Ok(DepartureSettlement::NotSettled);
+            };
+            // CR 701.20e + CR 400.7: transfer the original look, including
+            // ineligible cards, but never an occurrence that has left the hand.
+            let mut hand = std::mem::take(&mut state.private_look_ids);
+            hand.retain(|id| {
+                !departed.contains(id)
+                    && state
+                        .objects
+                        .get(id)
+                        .is_some_and(|obj| obj.zone == Zone::Hand)
+            });
+            effects::reveal_hand::publish_private_look(state, binding.0, &hand);
+            Some(binding)
+        };
+        let empty = state.edit_waiting_for(|waiting| {
+            let WaitingFor::RevealChoice {
+                player,
+                cards,
+                cardinality,
+                library_arranger,
+                ..
+            } = waiting
+            else {
+                unreachable!("editing the active hand choice")
+            };
+            if let Some((chooser, arranger)) = rebound {
+                *player = chooser;
+                *library_arranger = arranger;
+            }
+            cards.retain(|id| !departed.contains(id));
+            // CR 609.3: require only as many cards as remain.
+            *cardinality = effects::reveal_hand::achievable_cardinality(*cardinality, cards.len());
+            cards.is_empty()
+        });
+        if !empty {
+            return Ok(DepartureSettlement::NotSettled);
+        }
+        // CR 608.2c + CR 609.3: as for an initially empty hand, the
+        // continuation has no chosen object to act on.
+        if let Some(frame) = state.active_ability_continuation_frame_mut() {
+            frame.pending.chain.parent_target_missing_reason =
+                Some(ParentTargetMissingReason::RevealHandChoice);
+        }
+        let chooser = rebound.map_or(previous, |(chooser, _)| chooser);
+        return answer_prompt_for_departure(state, events, departure_triggers, chooser, Vec::new());
     }
     let WaitingFor::ChooseFromZoneChoice {
         player,
@@ -1969,16 +2360,34 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
     else {
         return Ok(DepartureSettlement::NotSettled);
     };
-    let player = *player;
-    if !super::players::is_alive(state, player)
-        || state.active_per_player_zone_choice().is_some()
+    if state.active_per_player_zone_choice().is_some()
         || state.active_per_category_zone_choice().is_some()
     {
         return Ok(DepartureSettlement::NotSettled);
     }
+    let cards = cards.clone();
+    let mut player = *player;
+    let mut substitute_for = None;
+    if !super::players::is_alive(state, player) {
+        if let Some(live) = rebind_departed_controllers_pick(state, player) {
+            state.edit_waiting_for(|waiting| {
+                if let WaitingFor::ChooseFromZoneChoice { player, .. } = waiting {
+                    *player = live;
+                }
+            });
+            player = live;
+        } else {
+            substitute_for = departed_controller_of_open_pick(state);
+            if substitute_for.is_none() {
+                return Ok(DepartureSettlement::NotSettled);
+            }
+        }
+    }
     let Some(refresh) = state
         .active_ability_continuation()
-        .and_then(|continuation| zone_choice_departure_refresh(&continuation.chain, player))
+        .and_then(|continuation| {
+            zone_choice_departure_refresh(state, &continuation.chain, player, &cards)
+        })
     else {
         return Ok(DepartureSettlement::NotSettled);
     };
@@ -1996,7 +2405,7 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
             effects::bolster::least_toughness_creatures(state, player)
         }
     };
-    if live == *cards {
+    if live == cards && substitute_for.is_none() {
         return Ok(DepartureSettlement::NotSettled);
     }
     // A Bolster with one creature left gets it without a prompt, as an untied
@@ -2014,18 +2423,13 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
         }
     });
     let Some(answer) = answer else {
+        if let Some(controller) = substitute_for {
+            effects::choose_from_zone::seat_substitute_for_open_choice(state, controller);
+        }
         return Ok(DepartureSettlement::NotSettled);
     };
-    // CR 608.2c + CR 609.3: a move of a pick nobody could make names no object,
-    // not the trigger's event or the ability's source.
     if answer.is_empty() {
-        if let Some(frame) = state.active_ability_continuation_frame_mut() {
-            let chain = &mut frame.pending.chain;
-            if effects::choose_from_zone::moves_the_pick(&chain.effect) {
-                chain.parent_target_missing_reason =
-                    Some(ParentTargetMissingReason::ChooseFromZone);
-            }
-        }
+        record_impossible_pick(state);
     }
     // CR 608.2d + CR 609.3: the choice is settled with what is left to choose
     // (nothing, or Bolster's one creature); the answer continues the resolution.
@@ -2047,6 +2451,109 @@ pub(crate) fn settle_zone_choice_candidates_after_departure(
     }
     adopt_departure_choice_outcome(state, events, outcome, event_start);
     Ok(DepartureSettlement::Settled)
+}
+
+/// CR 109.5 + CR 800.4a: `departed` left with a pick open. When they had only taken
+/// control of the resolving spell, and an earlier instruction of it published the
+/// objects it affected, the pick and the instructions after it belong to the spell's
+/// controller now, who is returned: Blackmail's revealed cards, or Memory Leak's
+/// "from that player's graveyard or hand" after the reveal. Candidates that left with
+/// the departed player (Cauldron's Gift picks from their own graveyard) are then
+/// dropped by the refresh; the pool is not gathered again for the new controller. A
+/// spell that published nothing before the pick (Eerie Ultimatum's "from your
+/// graveyard") is not covered.
+fn rebind_departed_controllers_pick(
+    state: &mut GameState,
+    departed: crate::types::player::PlayerId,
+) -> Option<crate::types::player::PlayerId> {
+    let chain = &state.active_ability_continuation()?.chain;
+    if chain.controller != departed
+        || state.chain_tracked_set_id.is_none()
+        || !effects::choose_from_zone::acts_on_the_pick(&chain.effect)
+    {
+        return None;
+    }
+    effects::rebind_departed_controllers_instructions(state)
+}
+
+/// CR 800.4g + CR 800.4h: the controller of the open pick's instructions, when they
+/// have left the game and the next of those instructions acts on the pick.
+fn departed_controller_of_open_pick(state: &GameState) -> Option<crate::types::player::PlayerId> {
+    let chain = &state.active_ability_continuation()?.chain;
+    (effects::choose_from_zone::acts_on_the_pick(&chain.effect)
+        && !super::players::is_alive(state, chain.controller))
+    .then_some(chain.controller)
+}
+
+/// CR 608.2c + CR 609.3: an instruction that acts on a pick nobody could make
+/// names no object, not the trigger's event or the ability's source.
+fn record_impossible_pick(state: &mut GameState) {
+    if let Some(frame) = state.active_ability_continuation_frame_mut() {
+        let chain = &mut frame.pending.chain;
+        if effects::choose_from_zone::acts_on_the_pick(&chain.effect) {
+            chain.parent_target_missing_reason = Some(ParentTargetMissingReason::ChooseFromZone);
+        }
+    }
+}
+
+/// CR 800.4a + CR 800.4g + CR 800.4h + CR 608.2d + CR 609.3: after a player
+/// leaves, bring an open election of who makes a departed controller's single zone
+/// choice (Blackmail's "you choose one of them") back in line with the game. With
+/// nothing left to choose from, nothing is chosen and the resolution goes on. When
+/// the player naming the substitute, or one who could be named, left, the
+/// substitute is elected anew among the players still in the game.
+fn settle_substitute_election_after_departure(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    departure_sweep: std::ops::Range<usize>,
+) -> Result<DepartureSettlement, EngineError> {
+    let WaitingFor::ChooseFromZoneOpponentChooser {
+        player,
+        candidates,
+        ability,
+        purpose: ZoneOpponentChooserPurpose::SubstituteChooser,
+        suspended_vote: None,
+        ..
+    } = &state.waiting_for
+    else {
+        return Ok(DepartureSettlement::NotSettled);
+    };
+    if state.active_per_player_zone_choice().is_some()
+        || !matches!(
+            ability.effect,
+            Effect::ChooseFromZone {
+                chooser: crate::types::ability::ZoneChoiceChooser::Controller,
+                reciprocal_role: None,
+                ..
+            }
+        )
+    {
+        return Ok(DepartureSettlement::NotSettled);
+    }
+    let election_stands = std::iter::once(player)
+        .chain(candidates)
+        .all(|&player| super::players::is_alive(state, player));
+    let ability = ability.clone();
+    let departed = moved_by_departure(&events[departure_sweep]);
+    if effects::choose_from_zone::zone_choice_candidates(state, &ability)
+        .iter()
+        .all(|id| departed.contains(id))
+    {
+        record_impossible_pick(state);
+        set_priority(state, super::engine::living_priority_seat(state));
+        resume_instructions_after_departure(state, events)?;
+        return Ok(DepartureSettlement::Settled);
+    }
+    if !election_stands {
+        set_priority(state, super::engine::living_priority_seat(state));
+        if let Some(only) =
+            effects::choose_from_zone::seat_living_chooser(state, &ability, ability.controller)
+        {
+            effects::choose_from_zone::resolve_with_choosing_player(state, &ability, only, events)
+                .map_err(|error| EngineError::InvalidAction(error.to_string()))?;
+        }
+    }
+    Ok(DepartureSettlement::NotSettled)
 }
 
 /// CR 800.4a + CR 400.7: Object IDs in the departure sweep's zone-change records are stale for
@@ -2146,6 +2653,67 @@ fn settle_zone_pick_candidates_after_departure(
         return Ok(DepartureSettlement::NotSettled);
     }
     answer_prompt_for_departure(state, events, departure_triggers, chooser, Vec::new())
+}
+
+/// CR 109.5 + CR 608.2d + CR 800.4a: bring an open pick of the card to cast ("you may
+/// cast a spell from your hand", Baral's Expertise; "from that player's graveyard",
+/// Sorcerous Squall) back in line with the game. Cards that left can't be picked. When
+/// the player picking had only taken control of the resolving spell, its controller now
+/// picks instead: from their own hand or graveyard for "your", or from the same
+/// player's graveyard. A pick from among other cards (looked at, exiled) keeps those
+/// that are left. With nothing to pick, nothing is cast and the resolution goes on.
+fn settle_cast_pick_after_departure(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    departure_sweep: std::ops::Range<usize>,
+    departure_triggers: DepartureTriggers,
+) -> Result<DepartureSettlement, EngineError> {
+    let WaitingFor::EffectZoneChoice {
+        player,
+        cards,
+        zone,
+        ..
+    } = &state.waiting_for
+    else {
+        return Ok(DepartureSettlement::NotSettled);
+    };
+    let (picker, offered, zone) = (*player, cards.clone(), *zone);
+    let (mut chooser, mut cards) = (picker, offered.clone());
+    let departed = moved_by_departure(&events[departure_sweep]);
+    if !super::players::is_alive(state, chooser) {
+        let Some(controller) = effects::rebind_departed_controllers_instructions(state) else {
+            return Ok(DepartureSettlement::NotSettled);
+        };
+        chooser = controller;
+        if matches!(zone, Zone::Hand | Zone::Graveyard) {
+            cards = state
+                .active_ability_continuation()
+                .map(|pick| {
+                    effects::cast_from_zone::current_pick_candidates(state, &pick.chain, zone)
+                })
+                .unwrap_or_default();
+        }
+    }
+    cards.retain(|id| !departed.contains(id));
+    if (chooser, &cards) == (picker, &offered) {
+        return Ok(DepartureSettlement::NotSettled);
+    }
+    let nothing_to_pick = cards.is_empty();
+    state.edit_waiting_for(|waiting| {
+        if let WaitingFor::EffectZoneChoice {
+            player,
+            cards: offered,
+            ..
+        } = waiting
+        {
+            *player = chooser;
+            *offered = cards;
+        }
+    });
+    if nothing_to_pick {
+        return answer_prompt_for_departure(state, events, departure_triggers, chooser, Vec::new());
+    }
+    Ok(DepartureSettlement::NotSettled)
 }
 
 /// CR 800.4a: run the instructions a departure's settlement resumed, and
@@ -3018,6 +3586,7 @@ pub(super) fn handles(waiting_for: &WaitingFor) -> bool {
             | WaitingFor::ClashChooseOpponent { .. }
             | WaitingFor::ChooseFromZoneOpponentChooser { .. }
             | WaitingFor::ClashCardPlacement { .. }
+            | WaitingFor::AuctionBid { .. }
             | WaitingFor::VoteChoice { .. }
             | WaitingFor::SeparatePilesChooseOpponent { .. }
             | WaitingFor::SeparatePilesPartition { .. }
@@ -3798,6 +4367,14 @@ fn finalize_standard_search_selection(
     // before (and instead of stranding) the ordinary rider.
     super::engine::resume_pending_continuation_if_priority(state, events)
         .expect("a settled search choice must resume its continuation");
+    // CR 608.2c: a delivery settles with its ChangeZone. If every move in the
+    // tail was gated off (Transmute Artifact finding nothing), none resolved.
+    if matches!(state.waiting_for, WaitingFor::Priority { .. })
+        && state.active_ability_continuation().is_none()
+        && state.active_change_zone_frame().is_none()
+    {
+        settle_pending_library_search_delivery(state, events);
+    }
     collect_search_observer_triggers(state, events, events_before_drain)
 }
 
@@ -3879,9 +4456,9 @@ fn apply_search_partition(
 
 impl VoteRoundState {
     /// The round an open vote carries: on its `WaitingFor::VoteChoice` prompt, or
-    /// held by the election of a substitute for its departed labeling controller.
+    /// held while choosing a substitute labeler or ordering teammates.
     /// `None` for any other wait.
-    fn from_waiting_for(waiting_for: WaitingFor) -> Option<Self> {
+    pub(crate) fn from_waiting_for(waiting_for: WaitingFor) -> Option<Self> {
         if let WaitingFor::ChooseFromZoneOpponentChooser { suspended_vote, .. } = waiting_for {
             return suspended_vote.map(|round| *round);
         }
@@ -3899,6 +4476,8 @@ impl VoteRoundState {
             actor,
             tally_mode,
             candidate_objects,
+            candidate_players,
+            player_filter,
             outcome_template,
             visibility,
             chain_root_targets,
@@ -3923,6 +4502,8 @@ impl VoteRoundState {
             actor,
             tally_mode,
             candidate_objects,
+            candidate_players,
+            player_filter,
             outcome_template,
             visibility,
             chain_root_targets,
@@ -3948,6 +4529,8 @@ impl VoteRoundState {
             actor,
             tally_mode,
             candidate_objects,
+            candidate_players,
+            player_filter,
             outcome_template,
             visibility,
             chain_root_targets,
@@ -3969,6 +4552,8 @@ impl VoteRoundState {
             actor,
             tally_mode,
             candidate_objects,
+            candidate_players,
+            player_filter,
             outcome_template,
             visibility,
             chain_root_targets,
@@ -3986,12 +4571,66 @@ impl VoteRoundState {
         self.ballots.iter().any(|(voter, _)| *voter == self.player)
     }
 
-    /// CR 608.2d + CR 701.38b: bring an object-pool vote's offered candidates
-    /// back in line with the board and current controller. A permanent that left,
-    /// or that the controller has come to control, is withdrawn in place, and one
-    /// that has become eligible is added at the end. No index changes meaning, so
-    /// every ballot already cast still names the object it was cast for.
+    /// CR 701.38d + CR 608.2d: only additional votes are optional. A label or an
+    /// "opponent chooses" pick never has one (`effects::vote::votes_due`).
+    pub(crate) fn may_decline_votes(&self) -> bool {
+        self.current_voter_has_voted() && self.remaining_votes > 0
+    }
+
+    fn voters(&self) -> Vec<PlayerId> {
+        std::iter::once(self.player)
+            .chain(self.remaining_voters.iter().map(|&(p, _)| p))
+            .collect()
+    }
+
+    pub(crate) fn has_team_order(&self, state: &GameState) -> bool {
+        let voters = self.voters();
+        (0..voters.len()).any(|i| super::turns::apnap_team_order(state, &voters[i..]).is_some())
+    }
+
+    /// CR 101.4 + CR 805.6: order simultaneous secret choices within a team.
+    pub(crate) fn team_order(&self, state: &GameState) -> Option<(PlayerId, Vec<PlayerId>)> {
+        if self.visibility != crate::types::ability::VoteVisibility::Secret
+            || !self.voter_scope.is_vote()
+            || self.actor != crate::types::game_state::VoteActor::SubjectActs
+            || self.current_voter_has_voted()
+        {
+            return None;
+        }
+        super::turns::apnap_team_order(state, &self.voters())
+    }
+
+    /// How many indexed candidates this round offers; 0 for a named vote.
+    fn candidate_count(&self) -> usize {
+        crate::types::game_state::vote_candidate_count(
+            &self.candidate_objects,
+            &self.candidate_players,
+        )
+    }
+
+    /// CR 608.2d + CR 701.38b: bring the offered candidates back in line with the
+    /// board and current controller. A player who left, a permanent that left, or
+    /// one that the controller has come to control is withdrawn in place, and a
+    /// permanent that has become eligible is added at the end. No index changes
+    /// meaning, so every ballot already cast still names what it was cast for.
     fn refresh_candidates(&mut self, state: &GameState) {
+        if let Some(filter) = &self.player_filter {
+            self.withdrawn_candidates = (0u32..)
+                .zip(&self.candidate_players)
+                .filter(|&(_, &id)| {
+                    !super::players::player_exists_for_choice(state, id)
+                        || !effects::matches_player_scope(
+                            state,
+                            id,
+                            filter,
+                            self.player,
+                            self.source_id,
+                        )
+                })
+                .map(|(index, _)| index)
+                .collect();
+            return;
+        }
         let Some(filter) = self.candidate_filter.as_deref() else {
             return;
         };
@@ -4030,9 +4669,19 @@ impl VoteRoundState {
     ///   who starts after them.
     /// * For a voter who has not started voting yet, an object-pool vote refreshes
     ///   its candidates immediately ([`Self::refresh_candidates`]).
-    fn reconcile_after_departure(&mut self, state: &GameState) {
+    fn reconcile_after_departure(&mut self, state: &mut GameState) {
+        let previous = self.controller;
         self.controller =
-            effects::vote::live_vote_controller(state, self.source_id, self.controller);
+            super::stack::live_resolving_controller(state, self.source_id, self.controller);
+        // CR 800.4a + CR 109.5: the spell's remaining instructions follow restored control.
+        if previous != self.controller {
+            if let Some(frame) = state.active_ability_continuation_frame_mut() {
+                let chain = &mut frame.pending.chain;
+                if chain.source_id == self.source_id && chain.controller == previous {
+                    chain.set_ability_controller_recursive(self.controller);
+                }
+            }
+        }
         let (scope, controller) = (self.voter_scope, self.controller);
         let votes_due = |voter| effects::vote::votes_due(state, scope, controller, voter);
         self.remaining_voters.retain_mut(|(voter, votes)| {
@@ -4047,16 +4696,73 @@ impl VoteRoundState {
             // pool only before their first vote in this round; once they have
             // cast one, all of their votes happen together.
             self.remaining_votes = votes_due(self.player);
-            if self.remaining_votes > 0 {
-                self.refresh_candidates(state);
-            }
         }
     }
 
-    /// CR 608.2d: whether a voter still has something to vote for.
-    fn offers_a_choice(&self) -> bool {
-        self.candidate_objects.is_empty()
-            || self.withdrawn_candidates.len() < self.candidate_objects.len()
+    /// CR 608.2d + CR 701.38d: skip empty offers and freeze simultaneous ballots.
+    fn seat_voter(&mut self, state: &GameState) -> bool {
+        loop {
+            if self.remaining_votes > 0 {
+                if !self.current_voter_has_voted() {
+                    self.refresh_candidates(state);
+                }
+                if self.withdrawn_candidates.len() < self.options.len() {
+                    return true;
+                }
+            }
+            if self.remaining_voters.is_empty() {
+                return false;
+            }
+            // CR 805.6: older saves may interleave teams in seat order.
+            let next = if self.visibility == crate::types::ability::VoteVisibility::Secret
+                && super::topology::side_takes_shared_turn(state, self.player)
+            {
+                let team = super::topology::team_members(state, self.player);
+                self.remaining_voters
+                    .iter()
+                    .position(|(p, _)| team.contains(p))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (self.player, self.remaining_votes) = self.remaining_voters.remove(next);
+        }
+    }
+
+    // The completed round moves straight into the tally without boxing it.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn next_prompt(
+        mut self,
+        state: &GameState,
+        chosen: Option<PlayerId>,
+    ) -> Result<WaitingFor, Self> {
+        if !self.seat_voter(state) {
+            return Err(self);
+        }
+        if let Some(prompt) = self.seat_labeler(state) {
+            return Ok(prompt);
+        }
+        if chosen != Some(self.player) {
+            if let (Some((player, candidates)), Some(ability)) = (
+                self.team_order(state),
+                state
+                    .resolving_stack_entry
+                    .as_ref()
+                    .and_then(|entry| entry.ability()),
+            ) {
+                return Ok(WaitingFor::ChooseFromZoneOpponentChooser {
+                    prior_choices: Default::default(),
+                    player,
+                    candidates,
+                    ability: Box::new(ability.clone()),
+                    purpose: ZoneOpponentChooserPurpose::PerPlayerChoiceOrder,
+                    outside_game_subset: None,
+                    suspended_vote: Some(Box::new(self)),
+                    suspended_auction: None,
+                });
+            }
+        }
+        Ok(self.into_waiting_for())
     }
 
     /// CR 800.4g + CR 800.4h: put the remaining labels of a friend-or-foe
@@ -4101,6 +4807,7 @@ impl VoteRoundState {
             purpose: ZoneOpponentChooserPurpose::SubstituteChooser,
             outside_game_subset: None,
             suspended_vote: Some(Box::new(self.clone())),
+            suspended_auction: None,
         })
     }
 }
@@ -4115,14 +4822,13 @@ impl VoteRoundState {
 /// and the post-vote continuation drains. On either arm the tally action's
 /// observer triggers are parked once when the action does not end at priority.
 ///
-/// `idx` is the ballot index: for named votes it indexes `options`; for object
-/// votes it indexes `candidate_objects`. Validation (membership / range) is the
+/// `idx` is the ballot index: for named votes it indexes `options`; for object and
+/// player votes it indexes the candidate list. Validation (membership / range) is the
 /// caller's responsibility — this function trusts `idx` to be in range for the
 /// active tallies vector.
 ///
-/// Secret ballots (`VoteVisibility::Secret`) suppress the per-ballot public
-/// `VoteCast` event; the single `VoteResolved` emitted when the queue empties is
-/// the simultaneous reveal.
+/// Secret ballots (`VoteVisibility::Secret`) withhold the public `VoteCast` events
+/// until every vote is in; [`finalize_vote`] then reveals them all.
 fn append_vote_ballot_and_advance(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
@@ -4133,8 +4839,8 @@ fn append_vote_ballot_and_advance(
     round.ballots.push_back((round.player, idx));
 
     // CR 701.38: Emit the public ballot event unless this is a secret vote —
-    // secret ballots are revealed simultaneously at `VoteResolved`, so the
-    // per-ballot `VoteCast` is withheld to avoid leaking the choice early.
+    // secret ballots are revealed together in `finalize_vote`, so the
+    // per-ballot `VoteCast` waits until then to avoid leaking the choice early.
     // CR 701.38c: a choice that is not a vote reports no vote at all.
     if round.voter_scope.is_vote()
         && round.visibility != crate::types::ability::VoteVisibility::Secret
@@ -4149,7 +4855,7 @@ fn append_vote_ballot_and_advance(
 
     // CR 701.38d: this ballot was one of the voter's votes.
     round.remaining_votes = round.remaining_votes.saturating_sub(1);
-    advance_vote_round(state, events, round)
+    advance_vote_round(state, events, round, None)
 }
 
 /// CR 701.38a + CR 701.38d + CR 101.4 + CR 800.4a: The single vote-advance
@@ -4167,26 +4873,12 @@ fn append_vote_ballot_and_advance(
 fn advance_vote_round(
     state: &mut GameState,
     events: &mut Vec<GameEvent>,
-    mut round: VoteRoundState,
+    round: VoteRoundState,
+    chosen: Option<PlayerId>,
 ) -> ResolutionChoiceOutcome {
-    // CR 701.38d: the same player goes on while they still have votes to cast.
-    if round.remaining_votes == 0 {
-        if round.remaining_voters.is_empty() {
-            return finalize_vote(state, events, round);
-        }
-        // CR 101.4: Advance to the next voter in turn order.
-        (round.player, round.remaining_votes) = round.remaining_voters.remove(0);
-        // CR 608.2d: refresh the candidate pool as the next voter starts voting,
-        // picking up any departure that happened while the previous voter was
-        // casting simultaneous votes (CR 701.38d).
-        round.refresh_candidates(state);
-    }
-    if !round.offers_a_choice() {
-        return finalize_vote(state, events, round);
-    }
-    let prompt = match round.seat_labeler(state) {
-        Some(election) => election,
-        None => round.into_waiting_for(),
+    let prompt = match round.next_prompt(state, chosen) {
+        Ok(prompt) => prompt,
+        Err(round) => return finalize_vote(state, events, round),
     };
     if state.waiting_for != prompt {
         state.set_waiting_for(prompt);
@@ -4212,6 +4904,9 @@ fn finalize_vote(
         source_id,
         tally_mode,
         candidate_objects,
+        candidate_players,
+        player_filter,
+        visibility,
         outcome_template,
         chain_root_targets,
         voter_scope,
@@ -4222,6 +4917,13 @@ fn finalize_vote(
     // actual vote, and nobody voted if a departure left nothing to vote for before
     // the first ballot. The spell goes on either way.
     if voter_scope.is_vote() && !ballots.is_empty() {
+        if visibility == crate::types::ability::VoteVisibility::Secret {
+            events.extend(ballots.iter().map(|&(voter, index)| GameEvent::VoteCast {
+                voter,
+                choice: options[index as usize].clone(),
+                source_id,
+            }));
+        }
         events.push(GameEvent::VoteResolved {
             source_id,
             tallies: options
@@ -4242,6 +4944,7 @@ fn finalize_vote(
         &ballots,
         tally_mode,
         &candidate_object_ids,
+        player_filter.as_ref().map(|_| &candidate_players),
         outcome_template.as_deref(),
         &chain_root_targets,
         events,
@@ -4305,7 +5008,11 @@ pub(crate) fn settle_vote_choice_after_departure(
         .expect("the open wait carries a vote round");
     round.reconcile_after_departure(state);
     let event_start = events.len();
-    let outcome = advance_vote_round(state, events, round);
+    let chosen = match &state.waiting_for {
+        WaitingFor::VoteChoice { player, .. } => Some(*player),
+        _ => None,
+    };
+    let outcome = advance_vote_round(state, events, round, chosen);
     if has_open_vote(&state.waiting_for) {
         return Ok(DepartureSettlement::NotSettled);
     }
@@ -4421,6 +5128,55 @@ fn finish_damage_rider_choices(
     Ok(ResolutionChoiceOutcome::WaitingFor(
         state.waiting_for.clone(),
     ))
+}
+
+fn advance_auction(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    round: AuctionRound,
+) -> Result<ResolutionChoiceOutcome, EngineError> {
+    let start = events.len();
+    let progress = effects::auction::reconcile_auction(state, round, events)
+        .map_err(|err| EngineError::InvalidAction(err.to_string()))?;
+    if progress != effects::ResolutionProgress::Waiting {
+        // CR 117.2e + CR 608.2c: resume once. A paused draw owns its new prompt.
+        set_priority(state, super::engine::living_priority_seat(state));
+        resume_with_error_propagation(state, events)?;
+        triggers::park_observer_triggers_if_paused(state, events, start);
+    }
+    Ok(ResolutionChoiceOutcome::WaitingFor(
+        state.waiting_for.clone(),
+    ))
+}
+
+/// The game after `bid` wins the open auction: its bidder has lost the life and the prize
+/// has resolved, or stopped at a choice. State-based actions haven't been checked yet
+/// (CR 704.3).
+pub(crate) fn preview_winning_bid(state: &GameState, bid: HighBid) -> Option<GameState> {
+    let mut round = AuctionRound::from_prompt(&state.waiting_for)?;
+    round.high = Some(bid);
+    round.outstanding.clear();
+    let mut after = state.clone();
+    advance_auction(&mut after, &mut Vec::new(), round).ok()?;
+    super::layers::flush_layers(&mut after);
+    Some(after)
+}
+
+pub(crate) fn settle_auction_after_departure(
+    state: &mut GameState,
+    events: &mut Vec<GameEvent>,
+    departure_triggers: DepartureTriggers,
+) -> Result<DepartureSettlement, EngineError> {
+    let Some(round) = AuctionRound::from_prompt(&state.waiting_for) else {
+        return Ok(DepartureSettlement::NotSettled);
+    };
+    let start = events.len();
+    let outcome = advance_auction(state, events, round)?;
+    if AuctionRound::from_prompt(&state.waiting_for).is_some() {
+        return Ok(DepartureSettlement::NotSettled);
+    }
+    adopt_answer_after_departure(state, events, departure_triggers, start, outcome);
+    Ok(DepartureSettlement::Settled)
 }
 
 pub(super) fn handle_resolution_choice(
@@ -5844,30 +6600,13 @@ pub(super) fn handle_resolution_choice(
                     "Selected card is not an eligible free-cast candidate".to_string(),
                 ));
             }
-            // CR 202.3: Re-check the MV budget at submission so a stale or
-            // hand-crafted action cannot exceed the running total.
-            if let Some(budget) = remaining_mv_budget {
-                let mv = state
-                    .objects
-                    .get(&chosen)
-                    // CR 202.3d + CR 709.4b: the chosen card is off the stack, so
-                    // a split card's MV budget is its combined halves — must match
-                    // the candidate-eligibility check in free_cast_from_zones.
-                    .map(|obj| obj.effective_mana_value())
-                    .unwrap_or(0);
-                if mv > budget {
-                    return Err(EngineError::InvalidAction(
-                        "Selected card exceeds the remaining total mana value".to_string(),
-                    ));
-                }
-            }
             // CR 608.2g: Cast the chosen spell during this resolution. The
             // success action re-opens the window with the count decremented and
             // the budget reduced by the spell's resulting mana value; there are
-            // no dig misses and a declined finalize-time MV check leaves the card
-            // where it is (RemainExiled — never reached here because the
-            // per-card MV is pre-checked and these casts carry no resulting-MV
-            // permission constraint).
+            // no dig misses. The election judges the per-spell limit and the
+            // remaining total again (CR 202.3): a listed card that no longer
+            // fits either is rejected below, stays where it is, and the window
+            // opens again without it.
             let window = FreeCastWindowResume {
                 controller: player,
                 remaining_casts,
@@ -6459,6 +7198,7 @@ pub(super) fn handle_resolution_choice(
                 purpose,
                 outside_game_subset,
                 suspended_vote,
+                suspended_auction,
                 ..
             },
             GameAction::ChooseZoneOpponentChooser { opponent },
@@ -6471,6 +7211,24 @@ pub(super) fn handle_resolution_choice(
                 )));
             }
             match purpose {
+                ZoneOpponentChooserPurpose::PerPlayerChoiceOrder if suspended_vote.is_some() => {
+                    let mut round = *suspended_vote.expect("the guard saw a suspended vote");
+                    if opponent != round.player {
+                        let Some(index) = round
+                            .remaining_voters
+                            .iter()
+                            .position(|(p, _)| *p == opponent)
+                        else {
+                            return Err(EngineError::InvalidAction("Voter is not queued".into()));
+                        };
+                        let next = round.remaining_voters.remove(index);
+                        round
+                            .remaining_voters
+                            .insert(0, (round.player, round.remaining_votes));
+                        (round.player, round.remaining_votes) = next;
+                    }
+                    advance_vote_round(state, events, round, Some(opponent))
+                }
                 ZoneOpponentChooserPurpose::PerPlayerChoiceOrder => {
                     // CR 101.4c: the chooser picked whose selection to make next.
                     // Candidates may include the chooser themself (each player).
@@ -6488,11 +7246,16 @@ pub(super) fn handle_resolution_choice(
                     }
                     ResolutionChoiceOutcome::WaitingFor(state.waiting_for.clone())
                 }
+                ZoneOpponentChooserPurpose::SubstituteChooser if suspended_auction.is_some() => {
+                    let mut round = *suspended_auction.expect("the guard saw a suspended auction");
+                    round.player = opponent;
+                    advance_auction(state, events, round)?
+                }
                 // CR 800.4g: the elected player makes the labels still to be made.
                 ZoneOpponentChooserPurpose::SubstituteChooser if suspended_vote.is_some() => {
                     let mut round = *suspended_vote.expect("the guard saw a suspended vote");
                     round.actor = crate::types::game_state::VoteActor::Delegated(opponent);
-                    advance_vote_round(state, events, round)
+                    advance_vote_round(state, events, round, None)
                 }
                 ZoneOpponentChooserPurpose::SubstituteChooser
                     if state.active_per_player_zone_choice().is_some() =>
@@ -6624,22 +7387,38 @@ pub(super) fn handle_resolution_choice(
                 ResolutionChoiceOutcome::WaitingFor(finish_with_continuation(state, player, events))
             }
         }
+        (waiting @ WaitingFor::AuctionBid { .. }, GameAction::SubmitBid { amount }) => {
+            let mut round = AuctionRound::from_prompt(&waiting).expect("matched an auction");
+            round
+                .submit(amount)
+                .map_err(|err| EngineError::InvalidAction(err.to_string()))?;
+            advance_auction(state, events, round)?
+        }
         // CR 701.38: Tally a vote, then either advance to the same voter's
         // next vote (CR 701.38d), the next voter (CR 101.4), or — if every
         // voter has voted — fan out the per-choice sub-effects via
         // `vote::resolve_tally_step` and drain the post-vote continuation unless an outcome parked a choice.
+        (
+            waiting @ WaitingFor::VoteChoice { .. },
+            GameAction::DecideOptionalEffect { accept: false },
+        ) => {
+            let mut round =
+                VoteRoundState::from_waiting_for(waiting).expect("the arm matched a VoteChoice");
+            if !round.may_decline_votes() {
+                return Err(EngineError::InvalidAction(
+                    "No optional votes remain".into(),
+                ));
+            }
+            round.remaining_votes = 0;
+            advance_vote_round(state, events, round, None)
+        }
         (waiting @ WaitingFor::VoteChoice { .. }, GameAction::ChooseOption { choice }) => {
             let round =
                 VoteRoundState::from_waiting_for(waiting).expect("the arm matched a VoteChoice");
-            // CR 701.38a: Validate the cast vote. Named votes match the choice
-            // word against the canonical options list. Object votes (where
-            // `candidate_objects` is non-empty) reject the string path — their
-            // candidates are not canonical option words and same-named
-            // candidates can't be disambiguated by string; those go through
-            // `SubmitVoteCandidate`.
-            if !round.candidate_objects.is_empty() {
+            // CR 701.38b: only named choices can be submitted as words.
+            if round.candidate_count() != 0 {
                 return Err(EngineError::InvalidAction(
-                    "Object-pool votes require SubmitVoteCandidate, not ChooseOption".into(),
+                    "Candidate votes require SubmitVoteCandidate, not ChooseOption".into(),
                 ));
             }
             let lower = choice.to_lowercase();
@@ -6653,21 +7432,18 @@ pub(super) fn handle_resolution_choice(
             // (parse_vote_block yields at most a few choices per Oracle text).
             append_vote_ballot_and_advance(state, events, idx as u32, round)
         }
-        // CR 701.38b: Object-pool vote ballot — the player picks one candidate
-        // object by index. Index-based submission disambiguates same-named
-        // candidates that `ChooseOption`'s string match cannot. Named votes
-        // (empty `candidate_objects`) reject this path.
+        // CR 701.38b: object and player choices use stable indices.
         (
             waiting @ WaitingFor::VoteChoice { .. },
             GameAction::SubmitVoteCandidate { candidate_index },
         ) => {
             let round =
                 VoteRoundState::from_waiting_for(waiting).expect("the arm matched a VoteChoice");
-            if (candidate_index as usize) >= round.candidate_objects.len() {
+            if (candidate_index as usize) >= round.candidate_count() {
                 return Err(EngineError::InvalidAction(format!(
                     "Invalid vote candidate index {}; {} candidates available",
                     candidate_index,
-                    round.candidate_objects.len()
+                    round.candidate_count()
                 )));
             }
             // CR 608.2d: a player can't choose an option that's illegal.
@@ -7614,7 +8390,9 @@ pub(super) fn handle_resolution_choice(
                 optional,
                 decline_runs_continuation,
                 cardinality,
+                purpose,
                 pending_mana_ability,
+                ..
             },
             GameAction::SelectCards { cards: chosen },
         ) => {
@@ -7631,11 +8409,12 @@ pub(super) fn handle_resolution_choice(
                 )
                 .map(ResolutionChoiceOutcome::WaitingFor);
             }
-            // CR 107.1c + CR 701.20a: "reveal any number of [filter] cards" —
-            // the selection is the reveal. Any subset (including none) is legal;
-            // the chosen cards are revealed and become the tracked set the
-            // continuation counts ("for each card revealed this way").
-            if cardinality == crate::types::ability::ObjectSelectionCardinality::AnyNumber {
+            // CR 107.1c + CR 701.20a: "reveal any number of [filter] cards" and
+            // "reveals three cards from their hand" — the selection is the
+            // reveal. The chosen cards are revealed and become the set the
+            // continuation reads ("for each card revealed this way", "one of
+            // them").
+            if purpose.selection_is_the_reveal(cardinality) {
                 effects::reveal_hand::validate_reveal_selection(&cards, cardinality, &chosen)?;
                 if effects::record_player_scope_reveal(state, player, chosen.clone(), events)
                     .is_none()
@@ -7643,7 +8422,14 @@ pub(super) fn handle_resolution_choice(
                     effects::reveal_hand::reveal_selected_hand_cards(
                         state, player, &chosen, events,
                     );
-                    effects::publish_scoped_reveal(state, player, chosen);
+                    match cardinality {
+                        ObjectSelectionCardinality::AnyNumber => {
+                            effects::publish_scoped_reveal(state, player, chosen);
+                        }
+                        ObjectSelectionCardinality::Exactly { .. } => {
+                            effects::publish_reveal_result(state, chosen);
+                        }
+                    }
                 }
                 set_priority(state, player);
                 super::engine::resume_pending_continuation_if_priority(state, events)
@@ -7657,7 +8443,8 @@ pub(super) fn handle_resolution_choice(
             // accept an empty selection to signal "I decline to reveal." The source
             // replacement's decline ability runs via `pending_continuation`, which the
             // effect's resolver populated with the decline branch before the prompt.
-            if optional && chosen.is_empty() {
+            if effects::reveal_hand::declines_reveal_choice(optional, cardinality, purpose, &chosen)
+            {
                 state
                     .resolve_and_apply_information(
                         &cards,
@@ -10279,19 +11066,9 @@ pub(super) fn handle_resolution_choice(
                     // event (one batched trigger occurrence, not two), and the
                     // consumed continuation is skipped on resume.
                     let mut chosen_ids: Vec<_> = chosen.to_vec();
-                    let absorbed_source = state.active_ability_continuation().and_then(|pending| {
-                        effects::change_zone::absorbed_self_move_member(&pending.chain)
-                    });
-                    if let Some(source) = absorbed_source {
+                    if let Some(source) = effects::change_zone::consume_absorbed_self_move(state) {
                         if !chosen_ids.contains(&source) {
                             chosen_ids.push(source);
-                        }
-                        // The source-exile instruction is consumed into this
-                        // batch; resume the chain at the instruction after it.
-                        if let Some(frame) = state.active_ability_continuation_frame_mut() {
-                            if let Some(next) = frame.pending.chain.sub_ability.clone() {
-                                frame.pending.chain = next;
-                            }
                         }
                     }
                     if dest_zone == Zone::Battlefield {
@@ -11523,7 +12300,7 @@ pub(super) fn handle_resolution_choice(
                 ..
             },
             GameAction::ChooseOption { choice },
-        ) if effects::choose::awaits_table_quality_team_order(state)
+        ) if effects::choose::pending_scoped_team_order(state).is_some()
             || effects::scoped_discard::awaits_team_order(state)
             || effects::scoped_library_search::awaits_team_order(state)
             || state
@@ -11542,9 +12319,9 @@ pub(super) fn handle_resolution_choice(
                         "Choose a player with an outstanding decision".into(),
                     )
                 })?;
-            if effects::choose::awaits_table_quality_team_order(state) {
-                effects::choose::choose_table_quality_team_order(state, seat).ok_or_else(|| {
-                    EngineError::InvalidAction("No quality decision for that player".into())
+            if effects::choose::pending_scoped_team_order(state).is_some() {
+                effects::choose::choose_scoped_team_order(state, seat).ok_or_else(|| {
+                    EngineError::InvalidAction("No pending instruction for that player".into())
                 })?;
                 set_priority(state, player);
                 resume_with_error_propagation(state, events)?;
@@ -13270,37 +14047,14 @@ pub(crate) fn abort_resolution_cast(
             );
             Ok(state.waiting_for.clone())
         }
-        ResolutionCastSuccessAction::FreeCastOfferRemaining {
-            controller,
-            remaining_casts,
-            remaining_mv_budget,
-            face_policy,
-            zones,
-            graveyard_replacement,
-            enters_with_modifications,
-            member_pool,
-        } => {
+        window @ ResolutionCastSuccessAction::FreeCastOfferRemaining { .. } => {
             // No spell was committed, so neither the cast count nor the mana
             // value budget changes. Recompute through the exact Free request
             // rather than retaining a stale candidate list or a policy-only
             // approximation of the rejected cast.
-            let window = FreeCastWindowResume {
-                controller,
-                remaining_casts,
-                remaining_mv_budget,
-                face_policy: *face_policy,
-                zones,
-                graveyard_replacement,
-                enters_with_modifications,
-                member_pool,
-            };
-            match window.reoffer(state) {
-                Some(offer) => {
-                    state.set_waiting_for(offer);
-                    Ok(state.waiting_for.clone())
-                }
-                None => Ok(finish_with_continuation(state, controller, events)),
-            }
+            let window = FreeCastWindowResume::from_success_action(window)
+                .expect("the success action is a free-cast window");
+            Ok(window.reoffer_or_finish(state, events))
         }
     }
 }
@@ -13606,6 +14360,30 @@ fn naming_source(
     .then_some(prompted.object_id)
 }
 
+/// CR 400.2 + CR 701.20e: a library is a hidden zone, so `player` looks at those of the
+/// `offered` cards that are in one (Knowledge Exploitation's find) while the offer to
+/// cast them stands.
+fn show_offered_library_cards(
+    state: &mut GameState,
+    player: crate::types::player::PlayerId,
+    offered: &[ObjectId],
+) {
+    let hidden: Vec<ObjectId> = offered
+        .iter()
+        .copied()
+        .filter(|id| {
+            state
+                .objects
+                .get(id)
+                .is_some_and(|card| card.zone == Zone::Library)
+        })
+        .collect();
+    if !hidden.is_empty() {
+        state.private_look_ids = hidden;
+        state.private_look_player = Some(player);
+    }
+}
+
 pub(crate) fn finish_with_continuation(
     state: &mut GameState,
     player: crate::types::player::PlayerId,
@@ -13635,6 +14413,154 @@ struct FreeCastWindowResume {
 }
 
 impl FreeCastWindowResume {
+    /// The window `waiting_for` offers, if it is one.
+    fn from_open_window(waiting_for: &WaitingFor) -> Option<Self> {
+        let WaitingFor::CastOffer {
+            player,
+            kind:
+                CastOfferKind::FreeCastWindow {
+                    candidates: _,
+                    remaining_casts,
+                    remaining_mv_budget,
+                    face_policy,
+                    zones,
+                    graveyard_replacement,
+                    enters_with_modifications,
+                    member_pool,
+                },
+        } = waiting_for
+        else {
+            return None;
+        };
+        Some(Self {
+            controller: *player,
+            remaining_casts: *remaining_casts,
+            remaining_mv_budget: *remaining_mv_budget,
+            face_policy: face_policy.clone(),
+            zones: zones.clone(),
+            graveyard_replacement: graveyard_replacement.clone(),
+            enters_with_modifications: enters_with_modifications.clone(),
+            member_pool: member_pool.clone(),
+        })
+    }
+
+    /// The window a cast made from it opens again, if it was made from one.
+    fn from_success_action(
+        action: crate::types::ability::ResolutionCastSuccessAction,
+    ) -> Option<Self> {
+        use crate::types::ability::ResolutionCastSuccessAction;
+        match action {
+            ResolutionCastSuccessAction::FreeCastOfferRemaining {
+                controller,
+                remaining_casts,
+                remaining_mv_budget,
+                face_policy,
+                zones,
+                graveyard_replacement,
+                enters_with_modifications,
+                member_pool,
+            } => Some(Self {
+                controller,
+                remaining_casts,
+                remaining_mv_budget,
+                face_policy: *face_policy,
+                zones,
+                graveyard_replacement,
+                enters_with_modifications,
+                member_pool,
+            }),
+            ResolutionCastSuccessAction::BottomMisses
+            | ResolutionCastSuccessAction::RippleOfferRemaining { .. } => None,
+        }
+    }
+
+    /// What `permission`, held by `card` while it is cast during a resolution, offers:
+    /// the window the cast was made from, or for another free cast a window over what
+    /// was offered: every card in `pick` the policy admits, or `card` alone for "you may
+    /// cast that card". `None` for a cast with a cost, and for one whose refusal moves
+    /// cards (cascade, discover, ripple); only abilities and a player's own library
+    /// offer those.
+    fn from_permission(
+        card: &crate::game::game_object::GameObject,
+        permission: &crate::types::ability::CastingPermission,
+        pick: Option<(Zone, Vec<ObjectId>)>,
+    ) -> Option<Self> {
+        use crate::types::ability::{
+            CastingPermission, ExileGrantCostProvenance, ResolutionCastSuccessAction,
+            ResolutionMvRejectAction,
+        };
+        let CastingPermission::ExileWithAltCost {
+            cost,
+            cost_provenance: ExileGrantCostProvenance::Alternative,
+            cast_transformed: false,
+            resolution_cleanup: Some(cleanup),
+            graveyard_replacement,
+            enters_with_modifications,
+            alt_ability_cost: None,
+            ..
+        } = permission
+        else {
+            return None;
+        };
+        if !matches!(
+            cleanup.success_action,
+            ResolutionCastSuccessAction::BottomMisses
+        ) {
+            return Self::from_success_action(cleanup.success_action.clone());
+        }
+        let free_and_nothing_else_to_move = *cost == crate::types::mana::ManaCost::zero()
+            && cleanup.exiled_misses.is_empty()
+            && cleanup.reject_action == ResolutionMvRejectAction::RemainExiled
+            && cleanup.delayed_trigger_receipts.is_empty();
+        let (zone, member_pool) = pick.unwrap_or_else(|| (card.zone, vec![card.id]));
+        free_and_nothing_else_to_move.then(|| Self {
+            controller: cleanup.face_policy.controller,
+            remaining_casts: Some(1),
+            remaining_mv_budget: None,
+            face_policy: cleanup.face_policy.clone(),
+            zones: vec![zone],
+            graveyard_replacement: graveyard_replacement.clone(),
+            enters_with_modifications: enters_with_modifications.clone(),
+            member_pool,
+        })
+    }
+
+    /// CR 109.5 + CR 400.7: the same window for `controller`, without the cards of its
+    /// batch that a departure moved: a spell already cast this way that was exiled with
+    /// its departed controller is a new object. `None` when that leaves no batch, since
+    /// an empty `member_pool` means a window that never had one.
+    fn after_departure(
+        mut self,
+        controller: crate::types::player::PlayerId,
+        departed: &HashSet<ObjectId>,
+    ) -> Option<Self> {
+        self.controller = controller;
+        self.face_policy.controller = controller;
+        let had_batch = !self.member_pool.is_empty();
+        self.member_pool.retain(|id| !departed.contains(id));
+        (!had_batch || !self.member_pool.is_empty()).then_some(self)
+    }
+
+    /// Offer the window again, or, with no card left to cast, run the resolution's
+    /// remaining instructions.
+    fn reoffer_or_finish(self, state: &mut GameState, events: &mut Vec<GameEvent>) -> WaitingFor {
+        let controller = self.controller;
+        match self.reoffer(state) {
+            Some(offer) => {
+                if let WaitingFor::CastOffer {
+                    kind: CastOfferKind::FreeCastWindow { candidates, .. },
+                    ..
+                } = &offer
+                {
+                    show_offered_library_cards(state, controller, candidates);
+                }
+                state.set_waiting_for(offer);
+                state.waiting_for.clone()
+            }
+            None => finish_with_continuation(state, controller, events),
+        }
+    }
+
     fn resolution_request(&self) -> casting::ResolutionCastRequest {
         effects::free_cast_from_zones::free_cast_window_resolution_request(
             self.controller,
@@ -13654,7 +14580,6 @@ impl FreeCastWindowResume {
         let candidates = effects::free_cast_from_zones::eligible_candidates(
             state,
             &self.zones,
-            self.remaining_mv_budget,
             &self.member_pool,
             &self.resolution_request(),
         );
